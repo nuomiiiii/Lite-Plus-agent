@@ -25,6 +25,20 @@ const (
 	maxOutboundProbeTimeout     = 10 * time.Second
 )
 
+var (
+	// ErrCoreNotRunning reports that the target proxy core has no live instance.
+	ErrCoreNotRunning = errors.New("core is not running")
+	// ErrOutboundNotFound reports that the requested outbound tag is absent from a live core.
+	ErrOutboundNotFound = errors.New("outbound not found")
+)
+
+type outboundNotFoundError struct {
+	tag string
+}
+
+func (e outboundNotFoundError) Error() string { return fmt.Sprintf("outbound %q not found", e.tag) }
+func (e outboundNotFoundError) Unwrap() error { return ErrOutboundNotFound }
+
 // OutboundProber is implemented by linked cores that support testing a live
 // outbound tag's connectivity against the fixed probe target.
 type OutboundProber interface {
@@ -105,11 +119,11 @@ func (c *singBoxCore) ProbeOutbound(ctx context.Context, tag string) (int64, int
 	inst := c.inst
 	c.mu.Unlock()
 	if inst == nil {
-		return 0, 0, errors.New("sing-box core is not running")
+		return 0, 0, fmt.Errorf("sing-box %w", ErrCoreNotRunning)
 	}
 	ob, loaded := inst.Outbound().Outbound(tag)
 	if !loaded || ob == nil {
-		return 0, 0, fmt.Errorf("outbound %q not found", tag)
+		return 0, 0, outboundNotFoundError{tag: tag}
 	}
 	if strings.EqualFold(ob.Type(), "block") {
 		return 0, 0, errors.New("block outbound rejects traffic")
@@ -217,7 +231,7 @@ func (c *xrayCore) ProbeOutbound(ctx context.Context, tag string) (int64, int, e
 	isBlackhole := c.isBlackholeOutboundLocked(tag)
 	c.mu.Unlock()
 	if inst == nil {
-		return 0, 0, errors.New("xray core is not running")
+		return 0, 0, fmt.Errorf("xray %w", ErrCoreNotRunning)
 	}
 	omFeat := inst.GetFeature(xoutbound.ManagerType())
 	if omFeat == nil {
@@ -225,7 +239,7 @@ func (c *xrayCore) ProbeOutbound(ctx context.Context, tag string) (int64, int, e
 	}
 	om, _ := omFeat.(xoutbound.Manager)
 	if om == nil || om.GetHandler(tag) == nil {
-		return 0, 0, fmt.Errorf("outbound %q not found", tag)
+		return 0, 0, outboundNotFoundError{tag: tag}
 	}
 	if isBlackhole {
 		return 0, 0, errors.New("blackhole outbound rejects traffic")

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -70,20 +71,62 @@ func (r *Runtime) handleTestOutbound(opID, eventID, coreName, tag string, timeou
 	send("applied", "", latencyMS, statusCode)
 }
 
+func isProbeCoreMissErr(err error) bool {
+	return errors.Is(err, coreadapter.ErrCoreNotRunning) || errors.Is(err, coreadapter.ErrOutboundNotFound)
+}
+
+func probeFallbackCores(ctx context.Context, tag string, probers []coreadapter.OutboundProber, prefErr error) (int64, int, error) {
+	for _, prober := range probers {
+		lat, code, err := prober.ProbeOutbound(ctx, tag)
+		if err == nil {
+			return lat, code, nil
+		}
+		if !isProbeCoreMissErr(err) {
+			return lat, code, err
+		}
+	}
+	return 0, 0, prefErr
+}
+
 func (r *Runtime) probeOutboundAcrossCores(ctx context.Context, coreName, tag string) (int64, int, error) {
 	want := strings.ToLower(strings.TrimSpace(coreName))
 	if want != "" {
+		var (
+			prefCore        coreadapter.Core
+			prefProber      coreadapter.OutboundProber
+			fallbackProbers []coreadapter.OutboundProber
+		)
 		for _, core := range r.cores {
-			if !strings.EqualFold(core.Name(), want) {
+			if strings.EqualFold(core.Name(), want) {
+				prefCore = core
+				if p, ok := core.(coreadapter.OutboundProber); ok {
+					prefProber = p
+				}
 				continue
 			}
-			prober, ok := core.(coreadapter.OutboundProber)
-			if !ok {
-				return 0, 0, fmt.Errorf("core %q does not support outbound probing", core.Name())
+			if prober, ok := core.(coreadapter.OutboundProber); ok && core.LiveInbounds() {
+				fallbackProbers = append(fallbackProbers, prober)
 			}
-			return prober.ProbeOutbound(ctx, tag)
 		}
-		return 0, 0, fmt.Errorf("core %q not available", want)
+		if prefCore == nil {
+			return 0, 0, fmt.Errorf("core %q not available", want)
+		}
+		if prefProber == nil {
+			return 0, 0, fmt.Errorf("core %q does not support outbound probing", prefCore.Name())
+		}
+		if prefCore.LiveInbounds() || len(fallbackProbers) == 0 {
+			lat, code, err := prefProber.ProbeOutbound(ctx, tag)
+			if err == nil || len(fallbackProbers) == 0 || !isProbeCoreMissErr(err) {
+				return lat, code, err
+			}
+			return probeFallbackCores(ctx, tag, fallbackProbers, err)
+		}
+
+		// Preferred core has no live inbounds, but another core on this node is live.
+		// Dual-core outbounds (e.g. shadowsocks/vless/vmess/trojan/socks/http) are loaded
+		// into every core, so probe live fallback cores before reporting core stopped.
+		prefErr := fmt.Errorf("%s %w", prefCore.Name(), coreadapter.ErrCoreNotRunning)
+		return probeFallbackCores(ctx, tag, fallbackProbers, prefErr)
 	}
 
 	var liveProbers []coreadapter.OutboundProber
@@ -115,8 +158,7 @@ func (r *Runtime) probeOutboundAcrossCores(ctx context.Context, coreName, tag st
 		if err == nil {
 			return lat, code, nil
 		}
-		msg := strings.ToLower(err.Error())
-		if lastErr == nil || (!strings.Contains(msg, "not found") && !strings.Contains(msg, "not running")) {
+		if lastErr == nil || !isProbeCoreMissErr(err) {
 			lastLatency, lastCode, lastErr = lat, code, err
 		}
 	}
