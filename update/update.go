@@ -18,24 +18,25 @@ import (
 	"github.com/nuomiiiii/lite-agent/cmd/flags"
 	"github.com/nuomiiiii/lite-agent/dnsresolver"
 	"github.com/nuomiiiii/lite-agent/remotecontrol"
-	"github.com/rhysd/go-github-selfupdate/selfupdate"
 )
 
 var (
-	CurrentVersion string = "0.2.2.1"
+	CurrentVersion string = "0.2.2.2"
 	// Repo is the Plus agent GitHub release channel. Do not point at Lite-agent.
 	Repo string = "nuomiiiii/Lite-Plus-agent"
 )
 
 const (
-	snapshotVersionPrefix         = "Snapshot-"
-	containerMarkerPath           = "/.lite-plus-agent-container"
-	liteContainerMarkerPath       = "/.lite-agent-container"
-	legacyContainerMarkerPath     = "/.komari-agent-container"
-	releaseAssetPrefix            = "Lite-Plus-agent"
+	snapshotVersionPrefix     = "Snapshot-"
+	containerMarkerPath       = "/.lite-plus-agent-container"
+	liteContainerMarkerPath   = "/.lite-agent-container"
+	legacyContainerMarkerPath = "/.komari-agent-container"
+	releaseAssetPrefix        = "Lite-Plus-agent"
 	githubAPIBaseURL          = "https://api.github.com"
 	regularCheckInterval      = 6 * time.Hour
 	retryCheckInterval        = 15 * time.Minute
+	assetDownloadTimeout      = 10 * time.Minute
+	streamCopyBufSize         = 32 * 1024
 )
 
 type buildTrack int
@@ -411,37 +412,31 @@ func currentExecutablePath() (string, error) {
 	return cmdPath, nil
 }
 
-func selfUpdateReleaseFromSnapshot(owner, repo string, candidate snapshotReleaseCandidate) *selfupdate.Release {
-	publishedAt := candidate.PublishedAt
-	return &selfupdate.Release{
-		Version:           semver.Version{},
-		AssetURL:          candidate.Asset.BrowserDownloadURL,
-		AssetByteSize:     candidate.Asset.Size,
-		AssetID:           candidate.Asset.ID,
-		ValidationAssetID: -1,
-		URL:               candidate.HTMLURL,
-		ReleaseNotes:      candidate.Body,
-		Name:              candidate.Name,
-		PublishedAt:       &publishedAt,
-		RepoOwner:         owner,
-		RepoName:          repo,
+type releaseAssetDownload struct {
+	Owner         string
+	Repo          string
+	AssetID       int64
+	AssetURL      string
+	AssetByteSize int
+}
+
+func releaseDownloadFromSnapshot(owner, repo string, candidate snapshotReleaseCandidate) *releaseAssetDownload {
+	return &releaseAssetDownload{
+		Owner:         owner,
+		Repo:          repo,
+		AssetID:       candidate.Asset.ID,
+		AssetURL:      candidate.Asset.BrowserDownloadURL,
+		AssetByteSize: candidate.Asset.Size,
 	}
 }
 
-func selfUpdateReleaseFromStable(owner, repo string, candidate stableReleaseCandidate) *selfupdate.Release {
-	publishedAt := candidate.PublishedAt
-	return &selfupdate.Release{
-		Version:           candidate.Version.base,
-		AssetURL:          candidate.Asset.BrowserDownloadURL,
-		AssetByteSize:     candidate.Asset.Size,
-		AssetID:           candidate.Asset.ID,
-		ValidationAssetID: -1,
-		URL:               candidate.HTMLURL,
-		ReleaseNotes:      candidate.Body,
-		Name:              candidate.Name,
-		PublishedAt:       &publishedAt,
-		RepoOwner:         owner,
-		RepoName:          repo,
+func releaseDownloadFromStable(owner, repo string, candidate stableReleaseCandidate) *releaseAssetDownload {
+	return &releaseAssetDownload{
+		Owner:         owner,
+		Repo:          repo,
+		AssetID:       candidate.Asset.ID,
+		AssetURL:      candidate.Asset.BrowserDownloadURL,
+		AssetByteSize: candidate.Asset.Size,
 	}
 }
 
@@ -467,7 +462,7 @@ func DoUpdateWorks(initialCheckFailed bool) {
 	}
 }
 
-func checkAndUpdateStable(currentVersion comparableVersion, updater *selfupdate.Updater) error {
+func checkAndUpdateStable(currentVersion comparableVersion) error {
 	owner, repo, releases, err := listUpdateReleases()
 	if err != nil {
 		return err
@@ -489,27 +484,15 @@ func checkAndUpdateStable(currentVersion comparableVersion, updater *selfupdate.
 	}
 
 	log.Printf("Will update %s from %s to %s\n", cmdPath, CurrentVersion, latest.TagName)
-	if err := replaceAgentBinary(updater, selfUpdateReleaseFromStable(owner, repo, latest), cmdPath); err != nil {
+	if err := replaceAgentBinary(releaseDownloadFromStable(owner, repo, latest), cmdPath); err != nil {
 		return fmt.Errorf("failed to update to stable release %s: %w", latest.TagName, err)
 	}
-	// Default is installed as a service, so don't automatically restart
-	//execPath, err := os.Executable()
-	//if err != nil {
-	//	return fmt.Errorf("failed to get current executable path: %v", err)
-	//}
-
-	// _, err = os.StartProcess(execPath, os.Args, &os.ProcAttr{
-	// 	Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
-	// })
-	// if err != nil {
-	// 	return fmt.Errorf("failed to restart program: %v", err)
-	// }
 	log.Printf("Successfully updated to version %s\n", latest.Version)
 	os.Exit(42)
 	return nil
 }
 
-func checkAndUpdateSnapshot(updater *selfupdate.Updater) error {
+func checkAndUpdateSnapshot() error {
 	if isContainerAgent() {
 		log.Println("Snapshot agent is running in a container; skip binary self-update. Refresh the ghcr.io image tagged 'snapshot' instead.")
 		return nil
@@ -538,7 +521,7 @@ func checkAndUpdateSnapshot(updater *selfupdate.Updater) error {
 	}
 
 	log.Printf("Will update %s from snapshot %s to %s\n", cmdPath, CurrentVersion, latest.TagName)
-	if err := replaceAgentBinary(updater, selfUpdateReleaseFromSnapshot(owner, repo, latest), cmdPath); err != nil {
+	if err := replaceAgentBinary(releaseDownloadFromSnapshot(owner, repo, latest), cmdPath); err != nil {
 		return fmt.Errorf("failed to update to snapshot %s: %w", latest.TagName, err)
 	}
 
@@ -569,13 +552,9 @@ func CheckAndUpdate() error {
 	log.Println("Checking update...")
 
 	http.DefaultClient = dnsresolver.GetHTTPClient(60 * time.Second)
-	updater, err := selfupdate.NewUpdater(selfupdate.Config{})
-	if err != nil {
-		return fmt.Errorf("failed to create updater: %v", err)
-	}
 
 	if detectBuildTrack(CurrentVersion) == snapshotTrack {
-		return checkAndUpdateSnapshot(updater)
+		return checkAndUpdateSnapshot()
 	}
 
 	currentVersion, err := parseVersion(CurrentVersion)
@@ -583,7 +562,7 @@ func CheckAndUpdate() error {
 		return fmt.Errorf("failed to parse current version: %v", err)
 	}
 
-	return checkAndUpdateStable(currentVersion, updater)
+	return checkAndUpdateStable(currentVersion)
 }
 
 func persistRemoteControlBeforeReplace(cmdPath string) error {
@@ -592,14 +571,166 @@ func persistRemoteControlBeforeReplace(cmdPath string) error {
 
 var (
 	persistRemoteControlState = persistRemoteControlBeforeReplace
-	updateBinaryTo            = func(updater *selfupdate.Updater, rel *selfupdate.Release, cmdPath string) error {
-		return updater.UpdateTo(rel, cmdPath)
+	assetAPIBaseURL           = githubAPIBaseURL
+	assetHTTPClient           = func() *http.Client {
+		return dnsresolver.GetHTTPClient(assetDownloadTimeout)
 	}
+	updateBinaryTo = streamUpdateBinaryTo
 )
 
-func replaceAgentBinary(updater *selfupdate.Updater, rel *selfupdate.Release, cmdPath string) error {
+// streamUpdateBinaryTo downloads the release asset directly to a temporary file
+// beside cmdPath and atomically swaps it into place. It streams through a 32KiB
+// buffer so 128MiB/256MiB hosts do not OOM during self-update.
+func streamUpdateBinaryTo(rel *releaseAssetDownload, cmdPath string) error {
+	if rel == nil {
+		return fmt.Errorf("release asset download metadata is nil")
+	}
+	if strings.TrimSpace(cmdPath) == "" {
+		return fmt.Errorf("target executable path is empty")
+	}
+
+	token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+	downloadURL := strings.TrimSpace(rel.AssetURL)
+	useAPIAuth := false
+	if token != "" && rel.Owner != "" && rel.Repo != "" && rel.AssetID > 0 {
+		downloadURL = fmt.Sprintf(
+			"%s/repos/%s/%s/releases/assets/%d",
+			strings.TrimRight(assetAPIBaseURL, "/"),
+			url.PathEscape(rel.Owner),
+			url.PathEscape(rel.Repo),
+			rel.AssetID,
+		)
+		useAPIAuth = true
+	}
+	if downloadURL == "" {
+		return fmt.Errorf("release asset URL is empty")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return fmt.Errorf("create download request: %w", err)
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("User-Agent", "Lite-Plus-agent")
+	if useAPIAuth {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+
+	baseClient := assetHTTPClient()
+	client := *baseClient
+	prevRedirect := baseClient.CheckRedirect
+	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if len(via) > 0 && !strings.EqualFold(r.URL.Host, via[0].URL.Host) {
+			r.Header.Del("Authorization")
+		}
+		if prevRedirect != nil {
+			return prevRedirect(r, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return nil
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("download release asset: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("download release asset returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	targetMode := os.FileMode(0o755)
+	if st, statErr := os.Stat(cmdPath); statErr == nil {
+		targetMode = st.Mode().Perm()
+		if targetMode == 0 {
+			targetMode = 0o755
+		}
+	}
+
+	updateDir := filepath.Dir(cmdPath)
+	baseName := filepath.Base(cmdPath)
+	tmpFile, err := os.CreateTemp(updateDir, fmt.Sprintf(".%s.new-*", baseName))
+	if err != nil {
+		return fmt.Errorf("create temporary update file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if tmpFile != nil {
+			_ = tmpFile.Close()
+		}
+		if !keepTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	buf := make([]byte, streamCopyBufSize)
+	written, err := io.CopyBuffer(tmpFile, resp.Body, buf)
+	if err != nil {
+		return fmt.Errorf("stream release asset to disk: %w", err)
+	}
+	if written <= 0 {
+		return fmt.Errorf("downloaded release asset is empty")
+	}
+	if rel.AssetByteSize > 0 && written != int64(rel.AssetByteSize) {
+		return fmt.Errorf("incomplete release download: got %d bytes, want %d", written, rel.AssetByteSize)
+	}
+	if resp.ContentLength > 0 && written != resp.ContentLength {
+		return fmt.Errorf("incomplete release download: got %d bytes, want %d", written, resp.ContentLength)
+	}
+	if err := tmpFile.Chmod(targetMode); err != nil {
+		return fmt.Errorf("chmod temporary update file: %w", err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return fmt.Errorf("sync temporary update file: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		tmpFile = nil
+		return fmt.Errorf("close temporary update file: %w", err)
+	}
+	tmpFile = nil
+
+	if err := swapExecutableFile(tmpPath, cmdPath); err != nil {
+		return err
+	}
+	keepTmp = true
+	return nil
+}
+
+func swapExecutableFile(newPath, cmdPath string) error {
+	if runtime.GOOS != "windows" {
+		if err := os.Rename(newPath, cmdPath); err != nil {
+			return fmt.Errorf("replace executable %q: %w", cmdPath, err)
+		}
+		return nil
+	}
+
+	oldPath := filepath.Join(filepath.Dir(cmdPath), fmt.Sprintf(".%s.old", filepath.Base(cmdPath)))
+	_ = os.Remove(oldPath)
+	hadOld := false
+	if _, err := os.Stat(cmdPath); err == nil {
+		if err := os.Rename(cmdPath, oldPath); err != nil {
+			return fmt.Errorf("move current executable aside: %w", err)
+		}
+		hadOld = true
+	}
+	if err := os.Rename(newPath, cmdPath); err != nil {
+		if hadOld {
+			_ = os.Rename(oldPath, cmdPath)
+		}
+		return fmt.Errorf("install new executable %q: %w", cmdPath, err)
+	}
+	_ = os.Remove(oldPath)
+	return nil
+}
+
+func replaceAgentBinary(rel *releaseAssetDownload, cmdPath string) error {
 	if err := persistRemoteControlState(cmdPath); err != nil {
 		return fmt.Errorf("persist remote-control state before replacing binary: %w", err)
 	}
-	return updateBinaryTo(updater, rel, cmdPath)
+	return updateBinaryTo(rel, cmdPath)
 }

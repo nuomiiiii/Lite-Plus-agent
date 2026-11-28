@@ -237,8 +237,10 @@ do not trigger normal stable-release note generation.
 Stable auto-update behavior:
 
 - The agent calls `update.CheckAndUpdate()` when auto-update is enabled.
-- `CheckAndUpdate()` uses `github.com/rhysd/go-github-selfupdate/selfupdate`.
-- That library's normal latest-release detection skips GitHub prereleases.
+- Stable updates list GitHub releases, skip drafts and prereleases, and stream
+  the matching asset to a temporary file beside the running binary before
+  renaming it into place. Do not pull the asset into memory with
+  `go-github-selfupdate`.
 - Therefore stable agents with auto-update enabled should not update to
   `Snapshot-*` prereleases.
 

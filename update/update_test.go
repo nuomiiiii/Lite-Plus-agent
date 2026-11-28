@@ -1,7 +1,10 @@
 package update
 
 import (
+	"bytes"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,12 +13,11 @@ import (
 
 	"github.com/nuomiiiii/lite-agent/cmd/flags"
 	"github.com/nuomiiiii/lite-agent/remotecontrol"
-	"github.com/rhysd/go-github-selfupdate/selfupdate"
 )
 
 func TestDefaultUpdateRepo(t *testing.T) {
-	if CurrentVersion != "0.2.2.1" {
-		t.Fatalf("CurrentVersion = %q, want 0.2.2.1", CurrentVersion)
+	if CurrentVersion != "0.2.2.2" {
+		t.Fatalf("CurrentVersion = %q, want 0.2.2.2", CurrentVersion)
 	}
 	if Repo != "nuomiiiii/Lite-Plus-agent" {
 		t.Fatalf("Repo = %q, want nuomiiiii/Lite-Plus-agent", Repo)
@@ -568,7 +570,7 @@ func TestReplaceAgentBinaryPersistsRemoteControlBeforeUpdate(t *testing.T) {
 	flags_pkg.GlobalConfig.RemoteControlEnabled = true
 	updated := false
 	persistRemoteControlState = persistRemoteControlBeforeReplace
-	updateBinaryTo = func(*selfupdate.Updater, *selfupdate.Release, string) error {
+	updateBinaryTo = func(*releaseAssetDownload, string) error {
 		enabled, ok, err := remotecontrol.Read(remotecontrol.PathForExecutable(exe))
 		if err != nil || !ok || !enabled {
 			t.Errorf("state before replace enabled=%t ok=%t err=%v", enabled, ok, err)
@@ -576,7 +578,7 @@ func TestReplaceAgentBinaryPersistsRemoteControlBeforeUpdate(t *testing.T) {
 		updated = true
 		return nil
 	}
-	if err := replaceAgentBinary(nil, &selfupdate.Release{}, exe); err != nil {
+	if err := replaceAgentBinary(&releaseAssetDownload{}, exe); err != nil {
 		t.Fatal(err)
 	}
 	if !updated {
@@ -593,14 +595,148 @@ func TestReplaceAgentBinarySkipsUpdateWhenPersistFails(t *testing.T) {
 	})
 	persistRemoteControlState = func(string) error { return errors.New("persist failed") }
 	updated := false
-	updateBinaryTo = func(*selfupdate.Updater, *selfupdate.Release, string) error {
+	updateBinaryTo = func(*releaseAssetDownload, string) error {
 		updated = true
 		return nil
 	}
-	if err := replaceAgentBinary(nil, &selfupdate.Release{}, "Lite-Plus-agent"); err == nil {
+	if err := replaceAgentBinary(&releaseAssetDownload{}, "Lite-Plus-agent"); err == nil {
 		t.Fatal("expected persist failure")
 	}
 	if updated {
 		t.Fatal("binary must not be replaced when remote-control state cannot be persisted")
+	}
+}
+
+func TestStreamUpdateBinaryToReplacesExecutable(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "")
+	payload := bytes.Repeat([]byte("lite-plus-agent-binary-chunk-"), 4096)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		if r.URL.Path == "/truncated" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload[:128])
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("upstream error"))
+	}))
+	defer srv.Close()
+
+	prevClient := assetHTTPClient
+	t.Cleanup(func() { assetHTTPClient = prevClient })
+	assetHTTPClient = func() *http.Client { return srv.Client() }
+
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "Lite-Plus-agent")
+	if err := os.WriteFile(exe, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Truncated download must fail without overwriting original binary or leaving temp files.
+	err := streamUpdateBinaryTo(&releaseAssetDownload{
+		AssetURL:      srv.URL + "/truncated",
+		AssetByteSize: len(payload),
+	}, exe)
+	if err == nil || !strings.Contains(err.Error(), "incomplete release download") {
+		t.Fatalf("expected incomplete download error, got %v", err)
+	}
+	got, err := os.ReadFile(exe)
+	if err != nil || string(got) != "old-binary" {
+		t.Fatalf("original binary modified after truncated download: data=%q err=%v", string(got), err)
+	}
+
+	// Non-200 response must fail cleanly.
+	if err := streamUpdateBinaryTo(&releaseAssetDownload{
+		AssetURL:      srv.URL + "/fail",
+		AssetByteSize: len(payload),
+	}, exe); err == nil {
+		t.Fatal("expected HTTP 502 failure")
+	}
+
+	// Valid download streams directly to disk and replaces target executable.
+	if err := streamUpdateBinaryTo(&releaseAssetDownload{
+		AssetURL:      srv.URL + "/ok",
+		AssetByteSize: len(payload),
+	}, exe); err != nil {
+		t.Fatalf("streamUpdateBinaryTo() error = %v", err)
+	}
+	got, err = os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("replaced binary mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".new-") {
+			t.Fatalf("leftover temporary update file: %s", entry.Name())
+		}
+	}
+}
+
+func TestStreamUpdateBinaryToUsesGitHubTokenAndStripsAuthOnCrossHostRedirect(t *testing.T) {
+	payload := []byte("private-release-binary-payload")
+	var cdnGotAuth string
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cdnGotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer cdn.Close()
+
+	var apiGotAuth, apiGotAccept, apiGotPath string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiGotAuth = r.Header.Get("Authorization")
+		apiGotAccept = r.Header.Get("Accept")
+		apiGotPath = r.URL.Path
+		http.Redirect(w, r, cdn.URL+"/blob", http.StatusFound)
+	}))
+	defer api.Close()
+
+	t.Setenv("GITHUB_TOKEN", "ghp_secret_token")
+	prevBase := assetAPIBaseURL
+	prevClient := assetHTTPClient
+	t.Cleanup(func() {
+		assetAPIBaseURL = prevBase
+		assetHTTPClient = prevClient
+	})
+	assetAPIBaseURL = api.URL
+	assetHTTPClient = func() *http.Client { return api.Client() }
+
+	exe := filepath.Join(t.TempDir(), "Lite-Plus-agent")
+	if err := os.WriteFile(exe, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := streamUpdateBinaryTo(&releaseAssetDownload{
+		Owner:         "acme",
+		Repo:          "private-agent",
+		AssetID:       99,
+		AssetURL:      "https://unused.example/asset",
+		AssetByteSize: len(payload),
+	}, exe); err != nil {
+		t.Fatalf("streamUpdateBinaryTo() error = %v", err)
+	}
+	if apiGotPath != "/repos/acme/private-agent/releases/assets/99" {
+		t.Fatalf("API path = %q", apiGotPath)
+	}
+	if apiGotAuth != "Bearer ghp_secret_token" || apiGotAccept != "application/octet-stream" {
+		t.Fatalf("API headers auth=%q accept=%q", apiGotAuth, apiGotAccept)
+	}
+	if cdnGotAuth != "" {
+		t.Fatalf("Authorization header leaked across redirect host: %q", cdnGotAuth)
+	}
+	got, err := os.ReadFile(exe)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("replaced binary = %q err=%v", string(got), err)
 	}
 }
