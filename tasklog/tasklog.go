@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -325,9 +326,13 @@ func (l *Log) SetLimitsForTest(retain time.Duration, capacity int) {
 }
 
 func truncateSummary(summary string) string {
-	const max = 256
+	const max = 64 << 10
 	if len(summary) <= max {
 		return summary
 	}
-	return summary[:max]
+	cut := max
+	for cut > 0 && !utf8.RuneStart(summary[cut]) {
+		cut--
+	}
+	return summary[:cut] + "\n[truncated]"
 }

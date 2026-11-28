@@ -1364,15 +1364,20 @@ func TestSingBoxChainGroupWrapsDirectFallback(t *testing.T) {
 	}
 	text := string(raw)
 	for _, part := range []string{
-		`"tag":"chain-exit-landings"`,
 		`"tag":"chain-exit"`,
 		`"tag":"relay-a"`,
-		`"outbounds":["chain-exit-landings","direct"]`,
-		`"type":"urltest"`,
+		`"type":"lite-fallback"`,
+		`"members":["relay-a","relay-b"]`,
+		`"outbounds":["relay-a","relay-b","direct"]`,
+		`"probe_url":`,
+		`"probe_interval":"1m"`,
 	} {
 		if !strings.Contains(text, part) {
 			t.Fatalf("missing %s in %s", part, text)
 		}
+	}
+	if strings.Contains(text, "chain-exit-landings") {
+		t.Fatal("direct fallback should probe members itself, not nest a landing urltest")
 	}
 }
 
@@ -1388,13 +1393,85 @@ func TestSingBoxFailoverFallbackDirectWrapsLandings(t *testing.T) {
 	}
 	text := string(raw)
 	for _, part := range []string{
-		`"tag":"chain-exit-landings"`,
-		`"outbounds":["relay-a","relay-b"]`,
-		`"outbounds":["chain-exit-landings","direct"]`,
+		`"tag":"chain-exit"`,
+		`"type":"lite-fallback"`,
+		`"members":["relay-a","relay-b"]`,
+		`"outbounds":["relay-a","relay-b","direct"]`,
+		`"failover":true`,
+		`"probe_url":`,
+		`"probe_interval":"1m"`,
 	} {
 		if !strings.Contains(text, part) {
 			t.Fatalf("missing %s in %s", part, text)
 		}
+	}
+	if strings.Contains(text, "chain-exit-landings") {
+		t.Fatal("direct fallback should probe members itself, not nest a landing urltest")
+	}
+}
+
+func TestSingBoxFailoverWithoutDirectUsesLiteFallback(t *testing.T) {
+	out := singBoxOutbounds([]OutboundSpec{
+		{ID: "hop-a", Name: "relay-a", Protocol: "vless", Enabled: true, SettingsJSON: `{"address":"a.example.com","port":443,"uuid":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}`},
+		{ID: "hop-b", Name: "relay-b", Protocol: "vless", Enabled: true, SettingsJSON: `{"address":"b.example.com","port":443,"uuid":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}`},
+		{ID: "grp", Name: "chain-exit", Protocol: "failover", Enabled: true, SettingsJSON: `{"chain_group":true,"member_ids":["hop-a","hop-b"],"strategy":"failover","interval":"300ms"}`},
+	})
+	raw, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, part := range []string{
+		`"type":"lite-fallback"`,
+		`"members":["relay-a","relay-b"]`,
+		`"outbounds":["relay-a","relay-b"]`,
+		`"probe_interval":"300ms"`,
+		`"failover":true`,
+	} {
+		if !strings.Contains(text, part) {
+			t.Fatalf("missing %s in %s", part, text)
+		}
+	}
+	if strings.Contains(text, `"outbounds":["relay-a","relay-b","direct"]`) {
+		t.Fatal("fallback_direct disabled should not attach a direct outbound")
+	}
+	if strings.Contains(text, `"type":"urltest"`) {
+		t.Fatal("probe-driven selection should not fall back to stock urltest")
+	}
+}
+
+func TestSingBoxGroupWritesConfiguredUDPProbe(t *testing.T) {
+	prev := UDPProbe()
+	t.Cleanup(func() { _ = SetUDPProbe(prev) })
+	if err := SetUDPProbe("203.0.113.9:3478"); err != nil {
+		t.Fatal(err)
+	}
+	out := singBoxOutbounds([]OutboundSpec{
+		{ID: "hop-a", Name: "relay-a", Protocol: "vless", Enabled: true, SettingsJSON: `{"address":"a.example.com","port":443,"uuid":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}`},
+		{ID: "hop-b", Name: "relay-b", Protocol: "vless", Enabled: true, SettingsJSON: `{"address":"b.example.com","port":443,"uuid":"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"}`},
+		{ID: "grp", Name: "chain-exit", Protocol: "failover", Enabled: true, SettingsJSON: `{"chain_group":true,"member_ids":["hop-a","hop-b"],"strategy":"failover","interval":"1m"}`},
+	})
+	raw, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, `"probe_udp":"203.0.113.9:3478"`) {
+		t.Fatalf("configured udp probe missing: %s", text)
+	}
+	if err := SetUDPProbe(""); err != nil {
+		t.Fatal(err)
+	}
+	out = singBoxOutbounds([]OutboundSpec{
+		{ID: "hop-a", Name: "relay-a", Protocol: "vless", Enabled: true, SettingsJSON: `{"address":"a.example.com","port":443,"uuid":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"}`},
+		{ID: "grp", Name: "chain-exit", Protocol: "failover", Enabled: true, SettingsJSON: `{"chain_group":true,"member_ids":["hop-a"],"strategy":"failover","interval":"1m","backup_direct":true}`},
+	})
+	raw, err = json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"probe_udp"`) {
+		t.Fatalf("empty udp probe should omit probe_udp: %s", raw)
 	}
 }
 
@@ -1409,7 +1486,13 @@ func TestSingBoxFailoverBackupDirect(t *testing.T) {
 	}
 	text := string(raw)
 	if !strings.Contains(text, `"outbounds":["relay-a","direct"]`) {
-		t.Fatalf("backup direct should urltest primary then direct: %s", text)
+		t.Fatalf("backup direct should try primary then direct: %s", text)
+	}
+	if !strings.Contains(text, `"members":["relay-a"]`) {
+		t.Fatalf("backup direct should probe the primary landing: %s", text)
+	}
+	if !strings.Contains(text, `"type":"lite-fallback"`) {
+		t.Fatalf("backup direct should use lite-fallback: %s", text)
 	}
 	if strings.Contains(text, "chain-exit-landings") {
 		t.Fatal("single-landing backup direct should not wrap an inner landing group")

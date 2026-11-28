@@ -19,6 +19,7 @@ import (
 	"github.com/nuomiiiii/lite-agent/dnsresolver"
 	"github.com/nuomiiiii/lite-agent/monitoring/netstatic"
 	monitoring "github.com/nuomiiiii/lite-agent/monitoring/unit"
+	"github.com/nuomiiiii/lite-agent/nodemgt/coreadapter"
 	nodemgtruntime "github.com/nuomiiiii/lite-agent/nodemgt/runtime"
 	"github.com/nuomiiiii/lite-agent/relocate"
 	"github.com/nuomiiiii/lite-agent/remotecontrol"
@@ -49,6 +50,14 @@ var RootCmd = &cobra.Command{
 		}
 		if err := validateRuntimeConfig(flags); err != nil {
 			return err
+		}
+		if err := coreadapter.SetUDPProbe(flags.NodemgtUDPProbe); err != nil {
+			return err
+		}
+		if flags.NodemgtUDPProbe == "" {
+			log.Println("nodemgt UDP probe not configured; UDP-only failover stays pending until nodemgt_udp_probe / AGENT_NODEMGT_UDP_PROBE is a reachable host:port echo target")
+		} else {
+			log.Printf("nodemgt UDP probe %s", coreadapter.UDPProbe())
 		}
 		if _, err := applySavedAgentToken(); err != nil {
 			return fmt.Errorf("load saved node token: %w", err)
@@ -340,6 +349,9 @@ func validateRuntimeConfig(config *pkg_flags.Config) error {
 	if (config.CFAccessClientID == "") != (config.CFAccessClientSecret == "") {
 		return fmt.Errorf("Cloudflare Access client ID and client secret must be configured together")
 	}
+	if _, err := coreadapter.ParseUDPProbeAddr(config.NodemgtUDPProbe); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -405,6 +417,7 @@ func init() {
 	RootCmd.PersistentFlags().IntVar(&flags.ProtocolVersion, "protocol-version", 2, "Report protocol version (2 only)")
 	RootCmd.PersistentFlags().BoolVar(&flags.DisableCompression, "disable-compression", false, "Disable v2 gzip/permessage-deflate compression")
 	RootCmd.PersistentFlags().StringVar(&flags.PreferIPVersion, "prefer-ip-version", "", "Prefer IP version for dashboard connections: 4 or 6")
+	RootCmd.PersistentFlags().StringVar(&flags.NodemgtUDPProbe, "nodemgt-udp-probe", "", "UDP echo host:port for node-management health probes")
 	RootCmd.PersistentFlags().ParseErrorsWhitelist.UnknownFlags = true
 }
 

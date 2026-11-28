@@ -357,3 +357,53 @@ func setMuxSessionIO(t *testing.T, s *mux.Session, reader buf.Reader, writer buf
 		reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem().Set(reflect.ValueOf(value))
 	}
 }
+
+type timeoutWrappingDispatcher struct {
+	readerExited chan struct{}
+}
+
+func (d *timeoutWrappingDispatcher) Type() any    { return routing.DispatcherType() }
+func (d *timeoutWrappingDispatcher) Start() error { return nil }
+func (d *timeoutWrappingDispatcher) Close() error { return nil }
+func (d *timeoutWrappingDispatcher) Dispatch(context.Context, xnet.Destination) (*transport.Link, error) {
+	return nil, nil
+}
+func (d *timeoutWrappingDispatcher) DispatchLink(_ context.Context, _ xnet.Destination, link *transport.Link) error {
+	// Mirror DefaultDispatcher.DispatchLink -> WrapLink wrapping link.Reader in *buf.TimeoutWrapperReader.
+	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+	reader := link.Reader
+	go func() {
+		defer close(d.readerExited)
+		_, _ = reader.ReadMultiBuffer()
+	}()
+	// Mirror outbound Handler.Dispatch calling common.Interrupt(link.Reader) on the wrapped reader (a no-op!).
+	common.Close(link.Writer)
+	common.Interrupt(link.Reader)
+	return nil
+}
+
+func TestDispatchReapsFreedomReaderWhenWrappedInTimeoutWrapperReader(t *testing.T) {
+	p := newPolicyEngine()
+	p.sync([]UserSpec{{ID: "ss-leak-user"}}, nil)
+	p.setMeterCore([]string{"ss-in"})
+	ctx, cancel := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
+		Tag:  "ss-in",
+		User: &protocol.MemoryUser{Email: "ss-leak-user"},
+	}))
+	defer cancel()
+
+	stub := &timeoutWrappingDispatcher{readerExited: make(chan struct{})}
+	d := &ipLimitDispatcher{Dispatcher: stub, policy: p}
+
+	// Simulate SS2022 singbridge.PipeConnWrapper.Close() which NEVER closes inLink.Writer.
+	_, err := d.Dispatch(ctx, xnet.TCPDestination(xnet.ParseAddress("127.0.0.1"), 443))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-stub.readerExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("outbound ReadMultiBuffer goroutine leaked after DispatchLink returned with TimeoutWrapperReader")
+	}
+}

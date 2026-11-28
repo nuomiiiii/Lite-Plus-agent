@@ -131,11 +131,12 @@ type frontSpec struct {
 	Exit             bool
 	ProxyProtocol    bool
 	AllowTransparent bool
-	LoopUser         string
-	LoopPass         string
-	LoopUUID         string
-	BuiltLogins      map[string]string
-	BuiltUUIDs       map[string]struct{}
+	LoopUser           string
+	LoopPass           string
+	LoopUUID           string
+	PreserveIdentity   bool
+	BuiltLogins        map[string]string
+	BuiltUUIDs         map[string]struct{}
 	Egress           []egressHop
 	TLS              *tls.Config
 	Network          string
@@ -167,6 +168,13 @@ func withFrontLoopbackAuth(fronts []frontSpec, loopUser, loopPass, loopUUID stri
 		fronts[i].LoopUUID = loopUUID
 		fronts[i].BuiltLogins = builtLogins
 		fronts[i].BuiltUUIDs = builtUUIDs
+	}
+	return fronts
+}
+
+func withFrontPreserveIdentity(fronts []frontSpec, preserve bool) []frontSpec {
+	for i := range fronts {
+		fronts[i].PreserveIdentity = preserve
 	}
 	return fronts
 }
@@ -1140,6 +1148,117 @@ func intersectTags(tags, policy []string) []string {
 	return out
 }
 
+func isLogicalRule(rule map[string]any) bool {
+	return rule != nil && strings.EqualFold(fmt.Sprint(rule["type"]), "logical")
+}
+
+func collectRuleUsers(rule map[string]any, userKey string) []string {
+	if rule == nil {
+		return nil
+	}
+	names := ruleStringList(rule[userKey])
+	if isLogicalRule(rule) {
+		for _, kid := range anyMaps(rule["rules"]) {
+			names = append(names, collectRuleUsers(kid, userKey)...)
+		}
+	}
+	out := make([]string, 0, len(names))
+	seen := map[string]struct{}{}
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out
+}
+
+func stripRuleScope(rule map[string]any, inboundKey, userKey string) map[string]any {
+	wr := cloneAnyMap(rule)
+	if wr == nil {
+		return map[string]any{}
+	}
+	delete(wr, inboundKey)
+	delete(wr, userKey)
+	if kids := anyMaps(wr["rules"]); len(kids) > 0 {
+		out := make([]map[string]any, 0, len(kids))
+		for _, kid := range kids {
+			stripped := stripRuleScope(kid, inboundKey, userKey)
+			if len(stripped) == 0 {
+				continue
+			}
+			out = append(out, stripped)
+		}
+		if len(out) == 0 {
+			delete(wr, "rules")
+		} else {
+			wr["rules"] = out
+		}
+	}
+	return wr
+}
+
+func constrainPolicyRule(rule map[string]any, inboundKey, userKey, outboundKey string, inTags, userNames []string, outTag string, xray bool) map[string]any {
+	if xray {
+		wr := cloneAnyMap(rule)
+		if wr == nil {
+			wr = map[string]any{}
+		}
+		wr["type"] = "field"
+		wr[inboundKey] = inTags
+		if len(userNames) > 0 {
+			wr[userKey] = xrayUserMatchValues(userNames)
+		} else {
+			delete(wr, userKey)
+		}
+		wr[outboundKey] = outTag
+		return wr
+	}
+	match := map[string]any{}
+	if len(inTags) > 0 {
+		match[inboundKey] = inTags
+	}
+	if len(userNames) > 0 {
+		match[userKey] = userNames
+	}
+	wr := cloneAnyMap(rule)
+	if wr == nil {
+		wr = map[string]any{}
+	}
+	if !isLogicalRule(wr) {
+		if len(inTags) > 0 {
+			wr[inboundKey] = inTags
+		}
+		if len(userNames) > 0 {
+			wr[userKey] = userNames
+		} else {
+			delete(wr, userKey)
+		}
+		wr[outboundKey] = outTag
+		return wr
+	}
+	dest := stripRuleScope(wr, inboundKey, userKey)
+	delete(dest, outboundKey)
+	groups := make([]map[string]any, 0, 2)
+	if len(match) > 0 {
+		groups = append(groups, match)
+	}
+	if len(dest) > 0 {
+		groups = append(groups, dest)
+	}
+	merged := flattenAND(groups)
+	if merged == nil {
+		merged = map[string]any{}
+	}
+	merged[outboundKey] = outTag
+	return merged
+}
+
 func ruleHasDestFilter(rule map[string]any) bool {
 	if rule == nil {
 		return false
@@ -1402,25 +1521,21 @@ func attachPolicyExit(obs, rules []map[string]any, users []UserSpec, policyTags 
 			wrapped = append(wrapped, rule)
 			continue
 		}
-		for _, u := range live {
-			wr := cloneAnyMap(rule)
-			if wr == nil {
-				wr = map[string]any{}
-			}
-			if xray {
-				wr["type"] = "field"
-			}
-			wr[inboundKey] = policyIn
-			wr[userKey] = []string{u.ID}
-			wr[outboundKey] = ensureVia(outTag, u.ID)
-			wrapped = append(wrapped, wr)
+		origUsers := collectRuleUsers(rule, userKey)
+		hadUsers := len(origUsers) > 0
+		targets := policyRuleMatchUsers(rule, userKey, live)
+		for _, u := range targets {
+			names := policyUserMatchNames(u, origUsers)
+			wrapped = append(wrapped, constrainPolicyRule(rule, inboundKey, userKey, outboundKey, policyIn, names, ensureVia(outTag, u.ID), xray))
 		}
-		if !ruleHasDestFilter(rule) {
+		if !ruleHasDestFilter(rule) && !hadUsers {
 			for _, tag := range policyIn {
 				covered[tag] = struct{}{}
 			}
 		}
-		wrapped = append(wrapped, rule)
+		if !hadUsers {
+			wrapped = append(wrapped, rule)
+		}
 	}
 	var uncovered []string
 	for _, tag := range policyTags {
@@ -1739,10 +1854,12 @@ func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec
 	defer front.drop(backend)
 	defer backend.Close()
 	_ = backend.SetDeadline(time.Now().Add(3 * time.Second))
-	if builtPass, ok := fspec.BuiltLogins[user]; !ok || builtPass != pass {
-		if fspec.LoopUser != "" {
-			token := base64.StdEncoding.EncodeToString([]byte(fspec.LoopUser + ":" + fspec.LoopPass))
-			req.Header.Set("Proxy-Authorization", "Basic "+token)
+	if !fspec.PreserveIdentity {
+		if builtPass, ok := fspec.BuiltLogins[user]; !ok || builtPass != pass {
+			if fspec.LoopUser != "" {
+				token := base64.StdEncoding.EncodeToString([]byte(fspec.LoopUser + ":" + fspec.LoopPass))
+				req.Header.Set("Proxy-Authorization", "Basic "+token)
+			}
 		}
 	}
 	if err := req.WriteProxy(backend); err != nil {
@@ -2313,10 +2430,12 @@ func handleIdentitySOCKSSpec(front *spliceFront, client net.Conn, fspec frontSpe
 	br := bufio.NewReader(backend)
 	backUser, backPass := user, pass
 	backGreeting := greeting
-	if builtPass, ok := fspec.BuiltLogins[user]; !ok || builtPass != pass {
-		if fspec.LoopUser != "" {
-			backUser, backPass = fspec.LoopUser, fspec.LoopPass
-			backGreeting = []byte{0x05, 0x01, 0x02}
+	if !fspec.PreserveIdentity {
+		if builtPass, ok := fspec.BuiltLogins[user]; !ok || builtPass != pass {
+			if fspec.LoopUser != "" {
+				backUser, backPass = fspec.LoopUser, fspec.LoopPass
+				backGreeting = []byte{0x05, 0x01, 0x02}
+			}
 		}
 	}
 	if _, err := backend.Write(backGreeting); err != nil {
@@ -2432,9 +2551,11 @@ func handleIdentityVLESSSpec(front *spliceFront, client net.Conn, fspec frontSpe
 	front.track(backend)
 	defer front.drop(backend)
 	defer backend.Close()
-	if _, built := fspec.BuiltUUIDs[strings.ToLower(strings.TrimSpace(uuid))]; !built && fspec.LoopUUID != "" && len(header) >= 17 {
-		if loopBytes, err := parseUUIDBytes(fspec.LoopUUID); err == nil {
-			copy(header[1:17], loopBytes)
+	if !fspec.PreserveIdentity {
+		if _, built := fspec.BuiltUUIDs[strings.ToLower(strings.TrimSpace(uuid))]; !built && fspec.LoopUUID != "" && len(header) >= 17 {
+			if loopBytes, err := parseUUIDBytes(fspec.LoopUUID); err == nil {
+				copy(header[1:17], loopBytes)
+			}
 		}
 	}
 	if _, err := backend.Write(header); err != nil {

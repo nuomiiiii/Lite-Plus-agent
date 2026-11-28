@@ -547,12 +547,12 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 			return false
 		}
 		return processRuntimeConfig(p, eventID)
-	case v2.MethodNodemgtControl:
+	case v2.MethodNodemgtControl, v2.MethodNodemgtProbe:
 		if nodemgtrt := nodemgtRuntimeHandle(); nodemgtrt != nil {
 			return nodemgtrt(params, eventID)
 		}
 		forgetV2Event(eventID)
-		log.Printf("nodemgt.control received before runtime start")
+		log.Printf("%s received before runtime start", method)
 		return false
 	case v2.MethodAgentFirewallSnapshot, v2.MethodAgentFirewallApply, v2.MethodAgentFirewallAdopt, v2.MethodAgentFirewallInstall:
 		return processFirewallEvent(conn, method, params)

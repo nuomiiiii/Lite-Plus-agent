@@ -70,11 +70,14 @@ const (
 	snapInternalReload
 )
 
+const currentTargetFingerprintVersion = 2
+
 type opLog struct {
-	LatestSeq    int            `json:"latest_seq"`
-	LatestID     string         `json:"latest_apply_id"`
-	LatestTarget string         `json:"latest_target"`
-	Applied      map[string]int `json:"applied"`
+	LatestSeq           int            `json:"latest_seq"`
+	LatestID            string         `json:"latest_apply_id"`
+	LatestTarget        string         `json:"latest_target"`
+	LatestTargetVersion int            `json:"latest_target_version,omitempty"`
+	Applied             map[string]int `json:"applied"`
 }
 
 type pendingUsage struct {
@@ -228,8 +231,6 @@ func (r *Runtime) refreshGeo(ctx context.Context) {
 }
 
 func (r *Runtime) HandleControl(params any, eventID string) bool {
-	r.opMu.Lock()
-	defer r.opMu.Unlock()
 	raw, _ := json.Marshal(params)
 	var cmd struct {
 		OperationID string          `json:"operation_id"`
@@ -239,6 +240,18 @@ func (r *Runtime) HandleControl(params any, eventID string) bool {
 	if err := json.Unmarshal(raw, &cmd); err != nil {
 		return false
 	}
+	if cmd.Kind == "testOutbound" {
+		var p struct {
+			Core      string `json:"core"`
+			Tag       string `json:"tag"`
+			TimeoutMS int    `json:"timeout_ms"`
+		}
+		_ = json.Unmarshal(cmd.Payload, &p)
+		go r.handleTestOutbound(cmd.OperationID, eventID, p.Core, p.Tag, p.TimeoutMS)
+		return true
+	}
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
 	status, lastErr, fp := "applied", "", ""
 	switch cmd.Kind {
 	case "needCSR":
@@ -317,7 +330,7 @@ func (r *Runtime) HandleControl(params any, eventID string) bool {
 				core.ClearUserIPs(id)
 			}
 		}
-	default:
+	case "applyConfig", "syncQuota", "":
 		if r.alreadyApplied(cmd.OperationID) {
 			break
 		}
@@ -336,6 +349,8 @@ func (r *Runtime) HandleControl(params any, eventID string) bool {
 				r.noteTarget(cmd.Payload)
 			}
 		}
+	default:
+		status, lastErr = "failed", fmt.Sprintf("unsupported control kind %q", cmd.Kind)
 	}
 	if r.result != nil {
 		r.result(v2.MethodNodemgtControlResult, map[string]any{
@@ -805,6 +820,7 @@ func (r *Runtime) restore() error {
 	if err := r.applySnapshotModeLocked(raw, snapInternalReload); err != nil {
 		return err
 	}
+	r.migrateLegacyTarget(raw)
 	for _, info := range r.certs.InspectFiles() {
 		if info.Err == nil && info.Fingerprint != "" {
 			r.certs.RememberFingerprint(info.Domain, info.Fingerprint)
@@ -1144,13 +1160,51 @@ func (r *Runtime) alreadyApplied(opID string) bool {
 }
 
 func (r *Runtime) staleTarget(payload json.RawMessage) bool {
+	r.mu.Lock()
+	latest := r.ops.LatestTarget
+	version := r.ops.LatestTargetVersion
+	r.mu.Unlock()
+	if latest == "" {
+		return false
+	}
+	if version < currentTargetFingerprintVersion {
+		legacy := legacyTargetFingerprintV1(payload)
+		if legacy == "" {
+			return false
+		}
+		return latest != legacy
+	}
 	fp := targetFingerprint(payload)
 	if fp == "" {
 		return false
 	}
+	return latest != fp
+}
+
+func (r *Runtime) migrateLegacyTarget(snapshot json.RawMessage) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.ops.LatestTarget != "" && r.ops.LatestTarget != fp
+	latest := r.ops.LatestTarget
+	version := r.ops.LatestTargetVersion
+	r.mu.Unlock()
+	if latest == "" || version >= currentTargetFingerprintVersion {
+		return
+	}
+	if legacyTargetFingerprintV1(snapshot) != latest {
+		return
+	}
+	fp := targetFingerprint(snapshot)
+	if fp == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.ops.LatestTarget == latest && r.ops.LatestTargetVersion < currentTargetFingerprintVersion {
+		r.ops.LatestTarget = fp
+		r.ops.LatestTargetVersion = currentTargetFingerprintVersion
+	}
+	st := r.ops
+	r.mu.Unlock()
+	raw, _ := json.Marshal(st)
+	_ = atomicWrite(filepath.Join(r.dir, "op-log.json"), raw)
 }
 
 func (r *Runtime) noteTarget(payload json.RawMessage) {
@@ -1160,18 +1214,69 @@ func (r *Runtime) noteTarget(payload json.RawMessage) {
 	}
 	r.mu.Lock()
 	r.ops.LatestTarget = fp
+	r.ops.LatestTargetVersion = currentTargetFingerprintVersion
 	st := r.ops
 	r.mu.Unlock()
 	raw, _ := json.Marshal(st)
 	_ = atomicWrite(filepath.Join(r.dir, "op-log.json"), raw)
 }
 
-func targetFingerprint(payload json.RawMessage) string {
+func legacyTargetFingerprintV1(payload json.RawMessage) string {
 	var snap struct {
 		Inbounds json.RawMessage `json:"inbounds"`
 		Users    []struct {
 			ID          string `json:"id"`
 			Status      string `json:"status"`
+			Credentials []struct {
+				UUID    string `json:"uuid"`
+				Secret  string `json:"secret"`
+				Enabled bool   `json:"enabled"`
+			} `json:"credentials"`
+		} `json:"users"`
+	}
+	if json.Unmarshal(payload, &snap) != nil {
+		return ""
+	}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func targetFingerprint(payload json.RawMessage) string {
+	var snap struct {
+		DialStack string `json:"dial_stack"`
+		Inbounds  []struct {
+			ID           string `json:"id"`
+			Core         string `json:"core"`
+			Listen       string `json:"listen"`
+			Port         int    `json:"port"`
+			Protocol     string `json:"protocol"`
+			Enabled      bool   `json:"enabled"`
+			StreamJSON   string `json:"stream_json"`
+			SettingsJSON string `json:"settings_json"`
+		} `json:"inbounds"`
+		Outbounds []struct {
+			ID           string `json:"id"`
+			Core         string `json:"core"`
+			Name         string `json:"name"`
+			Protocol     string `json:"protocol"`
+			SettingsJSON string `json:"settings_json"`
+			Enabled      bool   `json:"enabled"`
+		} `json:"outbounds"`
+		Routes []struct {
+			ID       string `json:"id"`
+			Priority int    `json:"priority"`
+			RuleJSON string `json:"rule_json"`
+			Enabled  bool   `json:"enabled"`
+		} `json:"routes"`
+		Users []struct {
+			ID          string   `json:"id"`
+			Username    string   `json:"username"`
+			Status      string   `json:"status"`
+			InboundIDs  []string `json:"inbound_ids"`
 			Credentials []struct {
 				UUID    string `json:"uuid"`
 				Secret  string `json:"secret"`

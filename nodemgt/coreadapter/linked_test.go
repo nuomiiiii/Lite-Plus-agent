@@ -1,6 +1,7 @@
 package coreadapter
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime/pprof"
 	"strings"
 	"testing"
 	"time"
@@ -395,6 +397,134 @@ func TestXraySS2022ClientFINReaps(t *testing.T) {
 	}
 }
 
+func TestXraySS2022FreedomDoesNotLeakReadMultiBufferGoroutines(t *testing.T) {
+	old := spliceHalfCloseWait
+	spliceHalfCloseWait = 100 * time.Millisecond
+	defer func() { spliceHalfCloseWait = old }()
+
+	// Local backend that replies once and closes (tests both server-close-first and client-close-first).
+	oneShot, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oneShot.Close()
+	go func() {
+		for {
+			c, err := oneShot.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 32)
+				n, _ := c.Read(buf)
+				if n > 0 {
+					_, _ = c.Write(buf[:n])
+				}
+			}(c)
+		}
+	}()
+
+	method := "2022-blake3-aes-128-gcm"
+	serverKey := ss2022Key("ss-server:ss-leak", method)
+	users := []UserSpec{{
+		ID: "u-ss-leak", UUID: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", Password: "pw1", QuotaBytes: 10 << 20,
+	}}
+	settings := fmt.Sprintf(`{"ss_method":%q,"ss_password":%q}`, method, serverKey)
+	clientPass := serverKey + ":" + ss2022Key("pw1", method)
+	core := NewXray()
+	defer core.Stop()
+	port := freePort(t)
+	if err := core.ApplyUsers(users); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.Start(context.Background(), []InboundSpec{{
+		ID: "ss-leak", Core: "xray", Listen: "127.0.0.1", Port: port, Protocol: "shadowsocks",
+		SettingsJSON: settings,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	waitProxy(t, addr)
+
+	m, err := shadowaead_2022.NewWithPassword(method, clientPass, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	countFreedomGoroutines := func() (int, string) {
+		var dump bytes.Buffer
+		_ = pprof.Lookup("goroutine").WriteTo(&dump, 2)
+		text := dump.String()
+		return strings.Count(text, "proxy/freedom.(*Handler).Process"), text
+	}
+	baseline, _ := countFreedomGoroutines()
+
+	const rounds = 10
+	for i := 0; i < rounds; i++ {
+		target := oneShot.Addr().String()
+		raw, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("round %d dial: %v", i, err)
+		}
+		_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+		conn, err := m.DialConn(raw, M.ParseSocksaddr(target))
+		if err != nil {
+			_ = raw.Close()
+			t.Fatalf("round %d ss dial: %v", i, err)
+		}
+		payload := []byte(fmt.Sprintf("ss2022-round-%02d", i))
+		if _, err := conn.Write(payload); err != nil {
+			_ = raw.Close()
+			t.Fatalf("round %d write: %v", i, err)
+		}
+		got := make([]byte, len(payload))
+		if _, err := io.ReadFull(conn, got); err != nil {
+			_ = raw.Close()
+			t.Fatalf("round %d read: %v", i, err)
+		}
+		if string(got) != string(payload) {
+			_ = raw.Close()
+			t.Fatalf("round %d echo=%q want=%q", i, got, payload)
+		}
+		_ = conn.Close()
+		_ = raw.Close()
+	}
+
+	// Verify usage metering still worked across all 20 SS2022 sessions.
+	var metered int64
+	for _, snap := range core.TakeSnapshots() {
+		if snap.UserID == "u-ss-leak" {
+			metered += snap.Bytes
+		}
+	}
+	if metered <= 0 {
+		t.Fatalf("expected metered bytes > 0 for SS2022 sessions, got %d", metered)
+	}
+
+	// Wait for freedom's UplinkOnly (2s) + cleanup and assert ZERO new freedom goroutines remain.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		leaked, text := countFreedomGoroutines()
+		if leaked <= baseline {
+			break
+		}
+		if time.Now().After(deadline) {
+			var sample []string
+			for _, block := range strings.Split(text, "\n\n") {
+				if strings.Contains(block, "proxy/freedom") || strings.Contains(block, "shadowsocks_2022") {
+					sample = append(sample, block)
+					if len(sample) >= 4 {
+						break
+					}
+				}
+			}
+			t.Fatalf("found %d leaked xray freedom goroutines (baseline=%d) after %d closed SS2022 sessions:\n%s", leaked-baseline, baseline, rounds, strings.Join(sample, "\n---\n"))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestMixedUserQuotaRestoreRestoresAuth(t *testing.T) {
 	echo := startEcho(t)
 	defer echo.Close()
@@ -708,6 +838,33 @@ func ss2022RoundTrip(proxyAddr, method, pass, dest string, payload []byte) ([]by
 		return nil, err
 	}
 	return buf, nil
+}
+
+func ss2022UDPRoundTrip(proxyAddr, method, pass, dest string, payload []byte) ([]byte, error) {
+	raw, err := net.DialTimeout("udp", proxyAddr, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+	m, err := shadowaead_2022.NewWithPassword(method, pass, nil)
+	if err != nil {
+		return nil, err
+	}
+	pc := m.DialPacketConn(raw)
+	raddr, err := net.ResolveUDPAddr("udp", dest)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := pc.WriteTo(payload, raddr); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 2048)
+	n, _, err := pc.ReadFrom(buf)
+	if err != nil {
+		return nil, err
+	}
+	return buf[:n], nil
 }
 
 func ssUDPRoundTrip(proxyAddr, method, pass, dest string, payload []byte) ([]byte, error) {

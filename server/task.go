@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -417,18 +418,31 @@ func defaultUploadTaskResult(taskID, result string, exitCode int, finishedAt tim
 		return false
 	}
 	payload := v2.BuildTaskResultPayload(taskID, result, exitCode, finishedAt, status)
+	maxRetries := flags.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
 	var err error
-	for attempt := 0; attempt <= flags.MaxRetries; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
 		err = postV2RPC(payload)
 		if err == nil {
 			return true
 		}
-		if attempt == flags.MaxRetries {
+		if attempt == maxRetries {
 			break
 		}
 		delay := time.Duration(flags.ReconnectInterval) * time.Second
 		if delay <= 0 {
 			delay = time.Second
+		}
+		for i := 0; i < attempt && delay < 15*time.Second; i++ {
+			delay *= 2
+		}
+		if delay > 15*time.Second {
+			delay = 15 * time.Second
+		}
+		if jitterRange := int64(delay / 2); jitterRange > 0 {
+			delay += time.Duration(rand.Int64N(jitterRange))
 		}
 		time.Sleep(delay)
 	}

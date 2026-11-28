@@ -211,6 +211,12 @@ func (c *singBoxCore) tryDynamicUserSyncLocked(nextUsers []UserSpec) bool {
 		if wasActive != nowActive {
 			return false
 		}
+		if identityFrontNeedsCoreUsers(in, c.routes, nextLive) {
+			return false
+		}
+		if inboundUserRouteChanged(c.routes, in, builtLive, nextLive) {
+			return false
+		}
 		if !nowActive || identityFront(in, nextLive) {
 			continue
 		}
@@ -434,6 +440,9 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 			)
 			if isIdentity {
 				pendingFronts = withFrontLoopbackAuth(pendingFronts, loopUser, loopPass, loopUUID, builtLogins, builtUUIDs)
+				if inboundHasUserRoutes(routes, in.ID) {
+					pendingFronts = withFrontPreserveIdentity(pendingFronts, true)
+				}
 			}
 		}
 		item := map[string]any{
@@ -585,7 +594,7 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 		}
 	}
 	obs := singBoxOutbounds(outbounds)
-	rules := append(singBoxSniffRules(inbounds, listenTags), singBoxRouteRules(routes, outbounds, listenTags)...)
+	rules := append(singBoxSniffRules(inbounds, listenTags), singBoxRouteRules(routes, outbounds, listenTags, inbounds, users)...)
 	if len(policyTags) > 0 {
 		var extra []frontSpec
 		var coreIn []map[string]any
@@ -781,43 +790,26 @@ func singBoxGroupOutbounds(row OutboundSpec, tag string, tags map[string]string)
 		return nil
 	}
 	failover := spec.Strategy == "failover" || strings.EqualFold(row.Protocol, "failover")
-	tolerance := 50
-	if failover {
-		tolerance = 10000
-	}
 	useDirect := spec.BackupDirect || spec.Fallback || (failover && len(members) == 1)
-	innerMembers := members
-	inner := map[string]any{
-		"type":                        "urltest",
-		"tag":                         tag,
-		"outbounds":                   innerMembers,
-		"url":                         chainProbeURL,
-		"interval":                    spec.Interval,
-		"tolerance":                   tolerance,
-		"interrupt_exist_connections": true,
+	outbounds := append([]string{}, members...)
+	if useDirect {
+		outbounds = append(outbounds, "direct")
 	}
-	if !useDirect {
-		return []map[string]any{inner}
+	item := map[string]any{
+		"type":           liteFallbackType,
+		"tag":            tag,
+		"outbounds":      outbounds,
+		"probe_url":      chainProbeURL,
+		"probe_interval": spec.Interval,
+		"members":        members,
 	}
-	if spec.BackupDirect || len(members) == 1 {
-		inner["outbounds"] = []string{members[0], "direct"}
-		inner["tolerance"] = 30000
-		return []map[string]any{inner}
+	if chainProbeUDP != "" {
+		item["probe_udp"] = chainProbeUDP
 	}
-	innerTag := tag + "-landings"
-	inner["tag"] = innerTag
-	return []map[string]any{
-		inner,
-		{
-			"type":                        "urltest",
-			"tag":                         tag,
-			"outbounds":                   []string{innerTag, "direct"},
-			"url":                         chainProbeURL,
-			"interval":                    spec.Interval,
-			"tolerance":                   30000,
-			"interrupt_exist_connections": true,
-		},
+	if failover {
+		item["failover"] = true
 	}
+	return []map[string]any{item}
 }
 
 func singBoxProxyOutbound(row OutboundSpec, tag string, tags map[string]string) map[string]any {
@@ -895,7 +887,7 @@ func singBoxProxyOutbound(row OutboundSpec, tag string, tags map[string]string) 
 	return item
 }
 
-func singBoxRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags map[string][]string) []map[string]any {
+func singBoxRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags map[string][]string, inbounds []InboundSpec, users []UserSpec) []map[string]any {
 	tags := outboundTagIndex(outbounds)
 	sorted := append([]RouteSpec(nil), routes...)
 	for i := 0; i < len(sorted); i++ {
@@ -905,22 +897,20 @@ func singBoxRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags
 			}
 		}
 	}
+	inboundByID := inboundSpecByID(inbounds)
 	var rules []map[string]any
 	for _, row := range sorted {
 		if !row.Enabled {
 			continue
 		}
-		var rule struct {
-			OutboundID string `json:"outbound_id"`
-			Domain     string `json:"domain"`
-			IP         string `json:"ip"`
-			Network    string `json:"network"`
-			Protocol   string `json:"protocol"`
-			Port       string `json:"port"`
-			Source     string `json:"source"`
-			InboundID  string `json:"inbound_id"`
+		rule, err := parseCompiledRouteRule(row.RuleJSON)
+		if err != nil {
+			continue
 		}
-		_ = json.Unmarshal([]byte(row.RuleJSON), &rule)
+		authUsers, ok := compileRouteAuthUsers(rule, inboundByID, users)
+		if !ok {
+			continue
+		}
 		item := map[string]any{}
 		tag := tags[rule.OutboundID]
 		if tag == "" {
@@ -948,6 +938,9 @@ func singBoxRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags
 		}
 		if tags := inboundAliasTags(rule.InboundID, inboundTags); len(tags) > 0 {
 			item["inbound"] = tags
+		}
+		if len(authUsers) > 0 {
+			item["auth_user"] = authUsers
 		}
 		rules = append(rules, mergeSingBoxGeo(item, parseGeoMatch(splitCSV(rule.Domain), splitCSV(rule.IP))))
 	}

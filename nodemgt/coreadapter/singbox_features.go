@@ -81,6 +81,7 @@ func plusOutboundRegistry() *outbound.Registry {
 	block.RegisterOutbound(registry)
 	group.RegisterSelector(registry)
 	group.RegisterURLTest(registry)
+	registerLiteFallback(registry)
 	socks.RegisterOutbound(registry)
 	http.RegisterOutbound(registry)
 	shadowsocks.RegisterOutbound(registry)

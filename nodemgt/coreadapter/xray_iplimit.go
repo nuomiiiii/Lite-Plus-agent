@@ -116,13 +116,43 @@ func (d *ipLimitDispatcher) Dispatch(ctx context.Context, dest xnet.Destination)
 		return nil, fmt.Errorf("user denied")
 	}
 	inLink, outLink := newDispatcherLinks(ctx)
+	rawOutReader := outLink.Reader
+	rawOutWriter := outLink.Writer
 	ls := d.trackAndMeterLinks(ctx, inLink, outLink)
+	stopCancel := context.AfterFunc(ctx, func() {
+		common.Close(inLink.Writer)
+		common.Interrupt(rawOutReader)
+		common.Close(rawOutWriter)
+		common.Interrupt(inLink.Reader)
+	})
 	go func() {
-		if err := d.Dispatcher.DispatchLink(ctx, dest, outLink); err != nil {
+		err := d.Dispatcher.DispatchLink(ctx, dest, outLink)
+		stopCancel()
+		// DefaultDispatcher.DispatchLink wraps outLink.Reader in *buf.TimeoutWrapperReader
+		// (which does not implement common.Interruptible), so outbound Handler.Dispatch's
+		// trailing common.Interrupt(link.Reader) is a no-op. For inbounds like SS2022 whose
+		// singbridge.PipeConnWrapper.Close() never closes inLink.Writer, freedom's requestDone
+		// goroutine would otherwise stay blocked on rawOutReader.ReadMultiBuffer() forever.
+		_, wrappedByDefault := outLink.Reader.(*buf.TimeoutWrapperReader)
+		if err != nil || wrappedByDefault {
 			common.Close(inLink.Writer)
+			common.Interrupt(rawOutReader)
+		}
+		if err != nil {
+			common.Close(rawOutWriter)
 			common.Interrupt(inLink.Reader)
 			if ls != nil {
 				_ = ls.Close()
+			}
+			if release != nil {
+				release()
+			}
+			return
+		}
+		if wrappedByDefault {
+			common.Close(rawOutWriter)
+			if ls != nil {
+				ls.finish()
 			}
 			if release != nil {
 				release()
@@ -142,8 +172,27 @@ func (d *ipLimitDispatcher) DispatchLink(ctx context.Context, dest xnet.Destinat
 		}
 		return fmt.Errorf("user denied")
 	}
+	var rawReader buf.Reader
+	var rawWriter buf.Writer
+	if link != nil {
+		rawReader = link.Reader
+		rawWriter = link.Writer
+	}
 	ls := d.trackAndMeterLink(ctx, link)
-	if err := d.Dispatcher.DispatchLink(ctx, dest, link); err != nil {
+	stopCancel := context.AfterFunc(ctx, func() {
+		common.Interrupt(rawReader)
+		common.Close(rawWriter)
+	})
+	err := d.Dispatcher.DispatchLink(ctx, dest, link)
+	stopCancel()
+	if link != nil {
+		_, wrappedByDefault := link.Reader.(*buf.TimeoutWrapperReader)
+		if err != nil || wrappedByDefault {
+			common.Interrupt(rawReader)
+			common.Close(rawWriter)
+		}
+	}
+	if err != nil {
 		if ls != nil {
 			_ = ls.Close()
 		}
@@ -425,10 +474,13 @@ func (d *ipLimitDispatcher) hold(ctx context.Context) (func(), bool) {
 	if len(releases) == 0 {
 		return nil, true
 	}
+	var releaseOnce sync.Once
 	release := func() {
-		for _, fn := range releases {
-			fn()
-		}
+		releaseOnce.Do(func() {
+			for _, fn := range releases {
+				fn()
+			}
+		})
 	}
 	context.AfterFunc(ctx, release)
 	return release, true

@@ -312,6 +312,12 @@ func (c *xrayCore) tryDynamicUserSyncLocked(nextUsers []UserSpec) bool {
 		if wasActive != nowActive {
 			return false
 		}
+		if identityFrontNeedsCoreUsers(in, c.routes, nextLive) {
+			return false
+		}
+		if inboundUserRouteChanged(c.routes, in, builtLive, nextLive) {
+			return false
+		}
 		if !nowActive || identityFront(in, nextLive) {
 			continue
 		}
@@ -650,12 +656,15 @@ func (c *xrayCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outboun
 					builtLoginMapFromAccounts(accounts, "user", "pass"),
 					builtUUIDSetFromClients(liveClients, "id"),
 				)
+				if inboundHasUserRoutes(routes, in.ID) {
+					inFronts = withFrontPreserveIdentity(inFronts, true)
+				}
 			}
 			fronts = append(fronts, inFronts...)
 		}
 	}
 	obs := xrayOutbounds(outbounds)
-	rules := xrayRouteRules(routes, outbounds, listenTags)
+	rules := xrayRouteRules(routes, outbounds, listenTags, inbounds, users)
 	if len(policyTags) > 0 {
 		var extra []frontSpec
 		var coreIn []map[string]any
@@ -1155,7 +1164,7 @@ func outboundStream(transport, security, sni, fingerprint, wsPath, wsHost, grpcS
 	return stream
 }
 
-func xrayRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags map[string][]string) []map[string]any {
+func xrayRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags map[string][]string, inbounds []InboundSpec, users []UserSpec) []map[string]any {
 	byID := map[string]string{}
 	for _, row := range outbounds {
 		if row.ID != "" && row.Name != "" {
@@ -1171,22 +1180,20 @@ func xrayRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags ma
 		}
 	}
 	groups := groupOutboundTags(outbounds)
+	inboundByID := inboundSpecByID(inbounds)
 	var rules []map[string]any
 	for _, row := range sorted {
 		if !row.Enabled {
 			continue
 		}
-		var s struct {
-			InboundID  string `json:"inbound_id"`
-			OutboundID string `json:"outbound_id"`
-			Domain     string `json:"domain"`
-			IP         string `json:"ip"`
-			Network    string `json:"network"`
-			Protocol   string `json:"protocol"`
-			Port       string `json:"port"`
-			Source     string `json:"source"`
+		s, err := parseCompiledRouteRule(row.RuleJSON)
+		if err != nil {
+			continue
 		}
-		_ = json.Unmarshal([]byte(row.RuleJSON), &s)
+		authUsers, ok := compileRouteAuthUsers(s, inboundByID, users)
+		if !ok {
+			continue
+		}
 		tag := byID[s.OutboundID]
 		if tag == "" {
 			tag = s.OutboundID
@@ -1202,6 +1209,9 @@ func xrayRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags ma
 		}
 		if tags := inboundAliasTags(s.InboundID, inboundTags); len(tags) > 0 {
 			rule["inboundTag"] = tags
+		}
+		if len(authUsers) > 0 {
+			rule["user"] = xrayUserMatchValues(authUsers)
 		}
 		if domains := splitCSV(s.Domain); len(domains) > 0 {
 			rule["domain"] = domains
@@ -1247,11 +1257,15 @@ func xrayBalancers(rows []OutboundSpec) ([]map[string]any, map[string]any) {
 	tags := outboundTagIndex(rows)
 	var balancers []map[string]any
 	var selectors []string
+	probeInterval := "1m"
 	for _, row := range rows {
 		if !row.Enabled || !chainGroupProtocol(row.Protocol) {
 			continue
 		}
 		spec := parseChainGroup(row)
+		if spec.Interval != "" {
+			probeInterval = spec.Interval
+		}
 		members := resolveMemberTags(spec.Members, tags)
 		if len(members) == 0 {
 			continue
@@ -1298,6 +1312,6 @@ func xrayBalancers(rows []OutboundSpec) ([]map[string]any, map[string]any) {
 	return balancers, map[string]any{
 		"subjectSelector": uniqueStrings(selectors),
 		"probeUrl":        chainProbeURL,
-		"probeInterval":   "1m",
+		"probeInterval":   probeInterval,
 	}
 }

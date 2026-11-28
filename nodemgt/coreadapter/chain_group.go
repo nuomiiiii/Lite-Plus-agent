@@ -2,10 +2,52 @@ package coreadapter
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
+	"strconv"
 	"strings"
 )
 
-const chainProbeURL = "https://www.gstatic.com/generate_204"
+var chainProbeURL = "https://www.gstatic.com/generate_204"
+
+// chainProbeUDP is the optional UDP echo address used by lite-fallback.
+// Empty means UDP-only members stay pending and remain candidates.
+var chainProbeUDP = ""
+
+// ParseUDPProbeAddr accepts host:port. Empty is valid and means "not configured".
+func ParseUDPProbeAddr(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	host, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", fmt.Errorf("nodemgt_udp_probe must be host:port, got %q", raw)
+	}
+	if strings.TrimSpace(host) == "" {
+		return "", fmt.Errorf("nodemgt_udp_probe host is empty")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("nodemgt_udp_probe port is invalid: %q", port)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// SetUDPProbe installs the Agent UDP echo target used by sing-box group config.
+// An invalid non-empty value is rejected and does not change the current target.
+func SetUDPProbe(raw string) error {
+	addr, err := ParseUDPProbeAddr(raw)
+	if err != nil {
+		return err
+	}
+	chainProbeUDP = addr
+	return nil
+}
+
+func UDPProbe() string {
+	return chainProbeUDP
+}
 
 func chainGroupProtocol(proto string) bool {
 	switch strings.ToLower(strings.TrimSpace(proto)) {

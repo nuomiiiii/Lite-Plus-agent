@@ -5,9 +5,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestBeginIsIdempotentForSameTaskID(t *testing.T) {
@@ -305,6 +307,39 @@ func TestCapacityPrefersDroppingAckedFinished(t *testing.T) {
 	}
 	if _, ok := store.Lookup("second"); !ok {
 		t.Fatal("unacked finished record was dropped")
+	}
+}
+
+func TestTruncateSummary64KiBAndUTF8Boundary(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "lite-agent-task-log.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const limit = 64 << 10
+	exact := strings.Repeat("a", limit)
+	entry, err := store.Finish("task-exact", exact, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.Summary != exact {
+		t.Fatalf("exact 64KiB summary should not be truncated, got len=%d", len(entry.Summary))
+	}
+
+	// Place a 3-byte UTF-8 rune ("中") straddling the 64KiB boundary (starts at limit-2).
+	straddle := strings.Repeat("a", limit-2) + "中" + "tail"
+	entry, err = store.Finish("task-utf8", straddle, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.ValidString(entry.Summary) {
+		t.Fatalf("truncated summary must remain valid UTF-8")
+	}
+	if !strings.HasSuffix(entry.Summary, "\n[truncated]") {
+		t.Fatalf("expected truncated suffix")
+	}
+	body := strings.TrimSuffix(entry.Summary, "\n[truncated]")
+	if len(body) != limit-2 {
+		t.Fatalf("expected straddling rune to be dropped cleanly, got body len=%d want=%d", len(body), limit-2)
 	}
 }
 

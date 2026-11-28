@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	pkg_flags "github.com/nuomiiiii/lite-agent/cmd/flags"
+	"github.com/nuomiiiii/lite-agent/nodemgt/coreadapter"
 	"github.com/nuomiiiii/lite-agent/remotecontrol"
 	"github.com/spf13/cobra"
 )
@@ -51,6 +52,9 @@ func TestValidateRuntimeConfig(t *testing.T) {
 		}, valid: true},
 		{name: "Cloudflare Access client ID only", mutate: func(c *pkg_flags.Config) { c.CFAccessClientID = "access-id" }},
 		{name: "Cloudflare Access client secret only", mutate: func(c *pkg_flags.Config) { c.CFAccessClientSecret = "access-secret" }},
+		{name: "empty udp probe", mutate: func(c *pkg_flags.Config) { c.NodemgtUDPProbe = "" }, valid: true},
+		{name: "udp probe host port", mutate: func(c *pkg_flags.Config) { c.NodemgtUDPProbe = "127.0.0.1:3478" }, valid: true},
+		{name: "invalid udp probe", mutate: func(c *pkg_flags.Config) { c.NodemgtUDPProbe = "not-a-host-port" }},
 	}
 
 	for _, tt := range tests {
@@ -643,5 +647,71 @@ func TestLoadEffectiveConfigReadsLegacyAutoDiscoveryMarker(t *testing.T) {
 	}
 	if config.AutoDiscoveryKey != "env-key" {
 		t.Fatalf("AGENT_AUTO_DISCOVERY_KEY = %q", config.AutoDiscoveryKey)
+	}
+}
+
+func TestLoadEffectiveConfigNodemgtUDPProbe(t *testing.T) {
+	prev := coreadapter.UDPProbe()
+	t.Cleanup(func() { _ = coreadapter.SetUDPProbe(prev) })
+
+	configPath := filepath.Join(t.TempDir(), "agent.json")
+	if err := os.WriteFile(configPath, []byte(`{"nodemgt_udp_probe":"10.0.0.1:3478"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_CONFIG_FILE", "")
+	t.Setenv("AGENT_NODEMGT_UDP_PROBE", "")
+	config := &pkg_flags.Config{ConfigFile: configPath}
+	command := &cobra.Command{Use: "test"}
+	command.Flags().StringVar(&config.NodemgtUDPProbe, "nodemgt-udp-probe", "", "")
+	command.Flags().StringVar(&config.ConfigFile, "config", configPath, "")
+	if err := command.ParseFlags(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadEffectiveConfig(command, config); err != nil {
+		t.Fatal(err)
+	}
+	if config.NodemgtUDPProbe != "10.0.0.1:3478" {
+		t.Fatalf("JSON nodemgt_udp_probe = %q", config.NodemgtUDPProbe)
+	}
+	if err := coreadapter.SetUDPProbe(config.NodemgtUDPProbe); err != nil {
+		t.Fatal(err)
+	}
+	if coreadapter.UDPProbe() != "10.0.0.1:3478" {
+		t.Fatalf("applied probe = %q", coreadapter.UDPProbe())
+	}
+
+	t.Setenv("AGENT_NODEMGT_UDP_PROBE", "127.0.0.1:9")
+	config = &pkg_flags.Config{ConfigFile: configPath}
+	command = &cobra.Command{Use: "test"}
+	command.Flags().StringVar(&config.NodemgtUDPProbe, "nodemgt-udp-probe", "", "")
+	command.Flags().StringVar(&config.ConfigFile, "config", configPath, "")
+	if err := command.ParseFlags(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadEffectiveConfig(command, config); err != nil {
+		t.Fatal(err)
+	}
+	if config.NodemgtUDPProbe != "127.0.0.1:9" {
+		t.Fatalf("env should override JSON, got %q", config.NodemgtUDPProbe)
+	}
+	if err := validateRuntimeConfig(config); err != nil {
+		t.Fatal(err)
+	}
+	if err := coreadapter.SetUDPProbe(config.NodemgtUDPProbe); err != nil {
+		t.Fatal(err)
+	}
+	if coreadapter.UDPProbe() != "127.0.0.1:9" {
+		t.Fatalf("applied env probe = %q", coreadapter.UDPProbe())
+	}
+
+	config.NodemgtUDPProbe = "bad"
+	if err := validateRuntimeConfig(config); err == nil {
+		t.Fatal("invalid host:port should fail validation")
+	}
+	if err := coreadapter.SetUDPProbe("also-bad"); err == nil {
+		t.Fatal("invalid probe must not be applied")
+	}
+	if coreadapter.UDPProbe() != "127.0.0.1:9" {
+		t.Fatalf("invalid probe changed current target to %q", coreadapter.UDPProbe())
 	}
 }
