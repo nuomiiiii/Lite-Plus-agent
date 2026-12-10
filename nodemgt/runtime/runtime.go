@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -516,7 +517,8 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			CertPath string `json:"cert_path"`
 			KeyPath  string `json:"key_path"`
 		} `json:"certs"`
-		DialStack string `json:"dial_stack"`
+		DialStack       string              `json:"dial_stack"`
+		ReverseForwards []v2.ReverseForward `json:"reverse_forwards,omitempty"`
 	}
 	if err := json.Unmarshal(payload, &snap); err != nil {
 		return err
@@ -661,7 +663,13 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 		})
 	}
 	ctx := context.Background()
-	if cores := usedCoreNames(inbounds); len(cores) > 0 {
+	cores := usedCoreNames(inbounds)
+	if !slices.Contains(cores, "xray") && slices.ContainsFunc(snap.ReverseForwards, func(row v2.ReverseForward) bool {
+		return row.InboundID == "" && row.Enabled
+	}) {
+		cores = append(cores, "xray")
+	}
+	if len(cores) > 0 {
 		if geosite, geoip := coreadapter.CollectGeo(rts); len(geosite) > 0 || len(geoip) > 0 {
 			if err := r.geo.Ensure(ctx, geosite, geoip, cores...); err != nil {
 				return fmt.Errorf("geo files: %w", err)
@@ -670,6 +678,9 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 	}
 	var firstErr error
 	for _, core := range r.cores {
+		if setter, ok := core.(interface{ SetReverseForwarding([]v2.ReverseForward) }); ok {
+			setter.SetReverseForwarding(snap.ReverseForwards)
+		}
 		if setter, ok := core.(interface {
 			SetForwarding([]coreadapter.OutboundSpec, []coreadapter.RouteSpec)
 		}); ok {
@@ -1247,8 +1258,9 @@ func legacyTargetFingerprintV1(payload json.RawMessage) string {
 
 func targetFingerprint(payload json.RawMessage) string {
 	var snap struct {
-		DialStack string `json:"dial_stack"`
-		Inbounds  []struct {
+		ReverseForwards []v2.ReverseForward `json:"reverse_forwards,omitempty"`
+		DialStack       string              `json:"dial_stack"`
+		Inbounds        []struct {
 			ID           string `json:"id"`
 			Core         string `json:"core"`
 			Listen       string `json:"listen"`

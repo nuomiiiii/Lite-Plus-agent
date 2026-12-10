@@ -28,6 +28,10 @@ func StartNodemgtRuntime(configFile string) {
 	})
 }
 
+func vlessReverseAvailable() bool {
+	return nodemgtruntime.Current() != nil
+}
+
 func nodemgtRuntimeHandle() func(any, string) bool {
 	rt := nodemgtruntime.Current()
 	if rt == nil {

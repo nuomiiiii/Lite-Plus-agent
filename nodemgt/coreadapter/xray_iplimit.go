@@ -1,6 +1,7 @@
 package coreadapter
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -700,9 +701,17 @@ func restoreXraySystemDialer() {
 	internet.InitSystemDialer(dc, om)
 }
 
-func startXrayInstance(raw []byte, policy *policyEngine) (*xraycore.Instance, error) {
-	inst, err := xraycore.StartInstance("json", raw)
+func startXrayInstance(ctx context.Context, raw []byte, policy *policyEngine) (*xraycore.Instance, error) {
+	config, err := xraycore.LoadConfig("json", bytes.NewReader(raw))
 	if err != nil {
+		return nil, err
+	}
+	inst, err := xraycore.NewWithContext(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
 		return nil, err
 	}
 	captureXraySystemDialer(inst)
