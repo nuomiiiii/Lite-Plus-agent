@@ -19,7 +19,7 @@ import (
 )
 
 func (c *xrayCore) ProbeReverse(ctx context.Context, chainID, revision string) (int64, int, string, error) {
-	return c.probeReverse(ctx, chainID, revision, "https://myip.ipip.net/json", "https://api.ipify.org")
+	return c.probeReverse(ctx, chainID, revision, "https://myip.ipip.net/json", "https://api64.ipify.org")
 }
 
 func (c *xrayCore) probeReverse(ctx context.Context, chainID, revision string, urls ...string) (int64, int, string, error) {
@@ -107,8 +107,8 @@ func probeReverseExitIP(ctx context.Context, url string, dial func(context.Conte
 			address = reply.Data.IP
 		}
 		ip, err := netip.ParseAddr(address)
-		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
-			return errors.New("probe target did not return a public IPv4 address")
+		if err != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" || ip.Is4In6() {
+			return errors.New("probe target did not return a public IP address")
 		}
 		exitIP = ip.String()
 		return nil
@@ -127,7 +127,7 @@ func reverseHomeActive(rows []v2.ReverseForward) bool {
 	return false
 }
 
-func xrayReverseForwarding(rows []v2.ReverseForward, inboundTags map[string][]string) ([]map[string]any, []map[string]any, error) {
+func xrayReverseForwarding(rows []v2.ReverseForward, inboundTags map[string][]string, dialStack string) ([]map[string]any, []map[string]any, error) {
 	var outbounds, rules []map[string]any
 	for _, row := range rows {
 		tag := reverseTag(row.ID)
@@ -146,7 +146,7 @@ func xrayReverseForwarding(rows []v2.ReverseForward, inboundTags map[string][]st
 			continue
 		}
 		address, err := netip.ParseAddr(row.Address)
-		if err != nil || !address.Is4() || row.Port <= 0 || row.Port > 65535 || row.UUID == "" || row.SNI == "" || row.PublicKey == "" || row.Fingerprint == "" {
+		if err != nil || address.Zone() != "" || address.Is4In6() || row.Port <= 0 || row.Port > 65535 || row.UUID == "" || row.SNI == "" || row.PublicKey == "" || row.Fingerprint == "" {
 			return nil, nil, fmt.Errorf("invalid VLESS reverse dial settings for %s", row.ID)
 		}
 		ingress, egress := tag+"-in", tag+"-direct"
@@ -160,20 +160,39 @@ func xrayReverseForwarding(rows []v2.ReverseForward, inboundTags map[string][]st
 			"streamSettings": outboundStream("tcp", "reality", row.SNI, row.Fingerprint, "", "", "", "", row.PublicKey, row.ShortID, "", ""),
 		}, map[string]any{
 			"tag": egress, "protocol": "freedom",
-			"settings": map[string]any{
-				"domainStrategy": "ForceIPv4",
-				"finalRules": []map[string]any{
-					{"action": "block", "ip": []string{
-						"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-						"172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3", "::/0",
-					}},
-					{"action": "allow", "network": "tcp,udp", "ip": []string{"0.0.0.0/0"}},
-				},
-			},
+			"settings": xrayReverseEgress(dialStack),
 		})
 		rules = append(rules, reverseRoute([]string{ingress}, egress))
 	}
 	return outbounds, rules, nil
+}
+
+func xrayReverseEgress(dialStack string) map[string]any {
+	strategy := "ForceIP"
+	if preference := xrayDomainStrategy(dialStack); preference != "" {
+		// Resolve within Xray before the destination is checked by finalRules.
+		strategy = "Force" + strings.TrimPrefix(preference, "Use")
+	}
+	allowed := []string{"0.0.0.0/0", "2000::/3"}
+	switch NormalizeDialStack(dialStack) {
+	case dialStackIPv4:
+		allowed = allowed[:1]
+	case dialStackIPv6:
+		allowed = allowed[1:]
+	}
+
+	return map[string]any{
+		"domainStrategy": strategy,
+		"finalRules": []map[string]any{
+			{"action": "block", "ip": []string{
+				"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+				"172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3",
+				"2001::/32", "2002::/16",
+			}},
+			{"action": "allow", "network": "tcp,udp", "ip": allowed},
+			{"action": "block", "ip": []string{"0.0.0.0/0", "::/0"}},
+		},
+	}
 }
 
 func reverseRoute(inboundTags []string, outboundTag string) map[string]any {

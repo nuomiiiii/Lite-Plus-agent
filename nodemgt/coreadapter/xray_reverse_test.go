@@ -1,6 +1,7 @@
 package coreadapter
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -78,6 +80,8 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 			}
 		case "/json":
 			fmt.Fprintf(w, `{"ret":"ok","data":{"ip":%q,"location":["中国"]}}`, fixtureExitIP)
+		case "/ipv6":
+			fmt.Fprintln(w, "2001:db8::99")
 		default:
 			fmt.Fprintln(w, fixtureExitIP)
 		}
@@ -218,6 +222,9 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	if _, status, ip, err := portal.probeReverse(fallbackCtx, chainID, revision, probeURL+"/slow", probeURL); err != nil || status != http.StatusOK || ip != fixtureExitIP {
 		t.Fatalf("reverse probe did not reserve time for the second endpoint: status %d, exit %q: %v", status, ip, err)
 	}
+	if _, status, ip, err := portal.probeReverse(ctx, chainID, revision, probeURL+"/ipv6"); err != nil || status != http.StatusOK || ip != "2001:db8::99" {
+		t.Fatalf("reverse probe did not accept an IPv6 echo: status %d, exit %q: %v", status, ip, err)
+	}
 	if _, _, ip, err := portal.probeReverse(ctx, chainID, "superseded", probeURL); err == nil || ip != "" {
 		t.Fatalf("reverse probe accepted a superseded configuration, exit %q: %v", ip, err)
 	}
@@ -244,5 +251,142 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	}
 	if snapshots := portal.TakeSnapshots(); totalUser(snapshots, "alice") == 0 || totalUser(snapshots, vlessBob) != 0 {
 		t.Fatal("reverse traffic was not attributed to the regular user")
+	}
+}
+
+func TestXrayReverseIPv6Callback(t *testing.T) {
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cert, key, _ := auditCerts(t)
+	decoy := startTLS13Decoy(t, cert, key)
+	defer decoy.Close()
+	privateKey, publicKey := realityKeys(t)
+	stream, err := json.Marshal(map[string]any{
+		"network": "tcp", "security": "reality",
+		"realitySettings": map[string]any{
+			"target": decoy.Addr().String(), "serverNames": []string{"audit.test"},
+			"privateKey": privateKey, "shortIds": []string{"abcd"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const chainID = "home-v6"
+	const vision = "xtls-rprx-vision"
+	portal := newXrayCore()
+	defer portal.Stop()
+	portal.StageUsers([]UserSpec{{ID: "alice", UUID: vlessAlice, Flow: vision}})
+	portal.SetReverseForwarding([]v2.ReverseForward{{
+		ID: chainID, InboundID: "portal-v6", Enabled: true, UUID: vlessBob, Flow: vision,
+	}})
+	if err := portal.Start(context.Background(), []InboundSpec{{
+		ID: "portal-v6", Core: "xray", Listen: "::1", Port: port, Protocol: "vless", StreamJSON: string(stream),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	home := newXrayCore()
+	defer home.Stop()
+	home.SetDialStack(dialStackIPv4)
+	home.SetReverseForwarding([]v2.ReverseForward{{
+		ID: chainID, Enabled: true, UUID: vlessBob, Address: "::1", Port: port, Flow: vision,
+		PublicKey: publicKey, SNI: "audit.test", ShortID: "abcd", Fingerprint: "chrome",
+	}})
+	if err := home.Start(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	manager := portal.inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	deadline := time.Now().Add(10 * time.Second)
+	for manager.GetHandler(reverseTag(chainID)) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("IPv6 callback did not register on the portal")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestXrayReverseConfigUsesNodeDNSAndDialStack(t *testing.T) {
+	core := newXrayCore()
+	_, publicKey := realityKeys(t)
+	core.SetReverseForwarding([]v2.ReverseForward{{
+		ID: "home", Enabled: true, UUID: vlessBob, Address: "2001:db8::8", Port: 443,
+		PublicKey: publicKey, SNI: "audit.test", ShortID: "abcd", Fingerprint: "chrome",
+	}})
+	doh := []string{"https+local://223.5.5.5/dns-query", "https+local://223.6.6.6/dns-query"}
+	core.SetXrayDoH(doh)
+	for _, test := range []struct {
+		stack    string
+		strategy string
+		allowed  []string
+	}{
+		{"dual", "ForceIP", []string{"0.0.0.0/0", "2000::/3"}},
+		{"ipv4", "ForceIPv4", []string{"0.0.0.0/0"}},
+		{"ipv6", "ForceIPv6", []string{"2000::/3"}},
+		{"prefer_ipv4", "ForceIPv4v6", []string{"0.0.0.0/0", "2000::/3"}},
+		{"prefer_ipv6", "ForceIPv6v4", []string{"0.0.0.0/0", "2000::/3"}},
+	} {
+		t.Run(test.stack, func(t *testing.T) {
+			core.SetDialStack(test.stack)
+			raw, err := core.configJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := xraycore.LoadConfig("json", bytes.NewReader(raw)); err != nil {
+				t.Fatalf("Xray rejected the reverse config: %v", err)
+			}
+			var config struct {
+				DNS struct {
+					Servers []string `json:"servers"`
+				} `json:"dns"`
+				Outbounds []struct {
+					Tag      string `json:"tag"`
+					Settings struct {
+						Address        string `json:"address"`
+						DomainStrategy string `json:"domainStrategy"`
+						FinalRules     []struct {
+							Action string   `json:"action"`
+							IP     []string `json:"ip"`
+						} `json:"finalRules"`
+					} `json:"settings"`
+				} `json:"outbounds"`
+			}
+			if err := json.Unmarshal(raw, &config); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(config.DNS.Servers, doh) {
+				t.Fatalf("unexpected Xray DNS: %v", config.DNS.Servers)
+			}
+			gotDial, gotExit := false, false
+			for _, row := range config.Outbounds {
+				switch row.Tag {
+				case reverseTag("home") + "-dial":
+					gotDial = row.Settings.Address == "2001:db8::8"
+				case reverseTag("home") + "-direct":
+					settings := row.Settings
+					gotExit = settings.DomainStrategy == test.strategy &&
+						len(settings.FinalRules) == 3 && slices.Equal(settings.FinalRules[1].IP, test.allowed) &&
+						settings.FinalRules[2].Action == "block"
+				}
+			}
+			if !gotDial || !gotExit {
+				t.Fatalf("unexpected reverse dial or egress for %s: %s", test.stack, raw)
+			}
+		})
+	}
+	core.SetXrayDoH(nil)
+	raw, err := core.configJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`"dns":`)) {
+		t.Fatal("clearing node DoH should restore Xray's default DNS")
 	}
 }

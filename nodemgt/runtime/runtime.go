@@ -514,6 +514,7 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			KeyPath  string `json:"key_path"`
 		} `json:"certs"`
 		DialStack       string              `json:"dial_stack"`
+		XrayDoH         []string            `json:"xray_doh,omitempty"`
 		ReverseForwards []v2.ReverseForward `json:"reverse_forwards,omitempty"`
 	}
 	if err := json.Unmarshal(payload, &snap); err != nil {
@@ -686,6 +687,9 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			SetDialStack(string)
 		}); ok {
 			setter.SetDialStack(snap.DialStack)
+		}
+		if setter, ok := core.(interface{ SetXrayDoH([]string) }); ok {
+			setter.SetXrayDoH(snap.XrayDoH)
 		}
 		if stager, ok := core.(interface {
 			StageUsers([]coreadapter.UserSpec)
@@ -1256,6 +1260,7 @@ func targetFingerprint(payload json.RawMessage) string {
 	var snap struct {
 		ReverseForwards []v2.ReverseForward `json:"reverse_forwards,omitempty"`
 		DialStack       string              `json:"dial_stack"`
+		XrayDoH         []string            `json:"xray_doh,omitempty"`
 		Inbounds        []struct {
 			ID           string `json:"id"`
 			Core         string `json:"core"`
