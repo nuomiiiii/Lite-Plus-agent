@@ -3,25 +3,26 @@ package coreadapter
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"time"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 	xoutbound "github.com/xtls/xray-core/features/outbound"
 	vlessinbound "github.com/xtls/xray-core/proxy/vless/inbound"
 )
 
-const reverseProbeURL = "https://api.ipify.org"
-
 func (c *xrayCore) ProbeReverse(ctx context.Context, chainID, revision string) (int64, int, string, error) {
-	return c.probeReverse(ctx, chainID, revision, reverseProbeURL)
+	return c.probeReverse(ctx, chainID, revision, "https://myip.ipip.net/json", "https://api.ipify.org")
 }
 
-func (c *xrayCore) probeReverse(ctx context.Context, chainID, revision, url string) (int64, int, string, error) {
+func (c *xrayCore) probeReverse(ctx context.Context, chainID, revision string, urls ...string) (int64, int, string, error) {
 	c.mu.Lock()
 	inst := c.inst
 	applied := false
@@ -50,16 +51,62 @@ func (c *xrayCore) probeReverse(ctx context.Context, chainID, revision, url stri
 
 	// The forced outbound is the portal's live reverse handler. Xray fails the
 	// dial if the handler disappears instead of using the default outbound.
+	dial := xrayProbeDialer(inst, tag)
+	ctx, cancel := normalizeProbeContext(ctx)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if len(urls) == 0 {
+		return 0, 0, "", errors.New("no reverse IP probe endpoints")
+	}
+
+	var lastLatency int64
+	var lastStatus int
+	var failures []error
+	for i, url := range urls {
+		// Leave time for the other endpoints when this one does not respond.
+		attempt, cancelAttempt := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(urls)-i))
+		latency, status, ip, err := probeReverseExitIP(attempt, url, dial)
+		cancelAttempt()
+		if err == nil {
+			return latency, status, ip, nil
+		}
+		lastLatency, lastStatus = latency, status
+		failures = append(failures, fmt.Errorf("%s: %w", url, err))
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return lastLatency, lastStatus, "", errors.Join(failures...)
+}
+
+func probeReverseExitIP(ctx context.Context, url string, dial func(context.Context, string, string) (net.Conn, error)) (int64, int, string, error) {
+	const maxReply = 1024
 	var exitIP string
-	latency, status, err := probeHTTP(ctx, http.MethodGet, url, xrayProbeDialer(inst, tag), func(resp *http.Response) error {
+	latency, status, err := probeHTTP(ctx, http.MethodGet, url, dial, func(resp *http.Response) error {
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxReply+1))
 		if err != nil {
 			return err
 		}
-		ip, err := netip.ParseAddr(strings.TrimSpace(string(body)))
+		if len(body) > maxReply {
+			return errors.New("reverse IP probe response is too large")
+		}
+		address := strings.TrimSpace(string(body))
+		if strings.HasPrefix(address, "{") {
+			var reply struct {
+				Result string `json:"ret"`
+				Data   struct {
+					IP string `json:"ip"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(body, &reply); err != nil || reply.Result != "ok" {
+				return errors.New("reverse IP probe returned an invalid JSON result")
+			}
+			address = reply.Data.IP
+		}
+		ip, err := netip.ParseAddr(address)
 		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
 			return errors.New("probe target did not return a public IPv4 address")
 		}

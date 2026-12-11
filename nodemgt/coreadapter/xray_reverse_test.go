@@ -68,7 +68,19 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 		if r.Method != http.MethodGet {
 			t.Errorf("expected GET probe, got %s", r.Method)
 		}
-		fmt.Fprintln(w, fixtureExitIP)
+		switch r.URL.Path {
+		case "/rejected":
+			http.Error(w, "upstream is unavailable", http.StatusServiceUnavailable)
+		case "/slow":
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2500 * time.Millisecond):
+			}
+		case "/json":
+			fmt.Fprintf(w, `{"ret":"ok","data":{"ip":%q,"location":["中国"]}}`, fixtureExitIP)
+		default:
+			fmt.Fprintln(w, fixtureExitIP)
+		}
 	}))
 	defer ipEcho.Close()
 	_, probePort, _ := net.SplitHostPort(ipEcho.Listener.Addr().String())
@@ -197,6 +209,14 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	defer cancel()
 	if _, status, ip, err := portal.probeReverse(ctx, chainID, revision, probeURL); err != nil || status != http.StatusOK || ip != fixtureExitIP {
 		t.Fatalf("reverse probe got status %d with exit %q: %v", status, ip, err)
+	}
+	if _, status, ip, err := portal.probeReverse(ctx, chainID, revision, probeURL+"/rejected", probeURL+"/json"); err != nil || status != http.StatusOK || ip != fixtureExitIP {
+		t.Fatalf("reverse probe did not recover with the JSON endpoint: status %d, exit %q: %v", status, ip, err)
+	}
+	fallbackCtx, cancelFallback := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelFallback()
+	if _, status, ip, err := portal.probeReverse(fallbackCtx, chainID, revision, probeURL+"/slow", probeURL); err != nil || status != http.StatusOK || ip != fixtureExitIP {
+		t.Fatalf("reverse probe did not reserve time for the second endpoint: status %d, exit %q: %v", status, ip, err)
 	}
 	if _, _, ip, err := portal.probeReverse(ctx, chainID, "superseded", probeURL); err == nil || ip != "" {
 		t.Fatalf("reverse probe accepted a superseded configuration, exit %q: %v", ip, err)
