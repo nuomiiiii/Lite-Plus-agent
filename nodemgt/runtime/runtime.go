@@ -241,14 +241,10 @@ func (r *Runtime) HandleControl(params any, eventID string) bool {
 	if err := json.Unmarshal(raw, &cmd); err != nil {
 		return false
 	}
-	if cmd.Kind == "testOutbound" {
-		var p struct {
-			Core      string `json:"core"`
-			Tag       string `json:"tag"`
-			TimeoutMS int    `json:"timeout_ms"`
-		}
+	if cmd.Kind == "testOutbound" || cmd.Kind == v2.ProbeVLESSReverse {
+		var p probePayload
 		_ = json.Unmarshal(cmd.Payload, &p)
-		go r.handleTestOutbound(cmd.OperationID, eventID, p.Core, p.Tag, p.TimeoutMS)
+		go r.handleProbe(cmd.OperationID, eventID, cmd.Kind, p)
 		return true
 	}
 	r.opMu.Lock()

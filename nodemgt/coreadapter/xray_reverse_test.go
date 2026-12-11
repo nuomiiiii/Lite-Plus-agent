@@ -2,8 +2,12 @@ package coreadapter
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -56,6 +60,22 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	}
 	if canReachEcho(vlessAlice) {
 		t.Fatal("offline tunnel fell back to the portal")
+	}
+
+	const probeIP = "192.0.2.13"
+	const fixtureExitIP = "203.0.113.99"
+	ipEcho := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("expected GET probe, got %s", r.Method)
+		}
+		fmt.Fprintln(w, fixtureExitIP)
+	}))
+	defer ipEcho.Close()
+	_, probePort, _ := net.SplitHostPort(ipEcho.Listener.Addr().String())
+	probeURL := "http://" + net.JoinHostPort(probeIP, probePort)
+	revision := fmt.Sprintf("%x", sha256.Sum256([]byte(vlessBob)))
+	if _, _, ip, err := portal.probeReverse(context.Background(), chainID, revision, probeURL); err == nil || ip != "" {
+		t.Fatalf("disconnected tunnel reported a reachable exit %q: %v", ip, err)
 	}
 
 	home := newXrayCore()
@@ -139,6 +159,17 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 			"network": protocol, "ip": []string{testIP}, "outboundTag": tag,
 		}}, cfg.Routing.Rules...)
 	}
+	cfg.Outbounds = append(cfg.Outbounds, map[string]any{
+		"tag": "fixture-probe", "protocol": "freedom",
+		"settings": map[string]any{
+			"redirect":   ipEcho.Listener.Addr().String(),
+			"finalRules": []map[string]string{{"action": "allow"}},
+		},
+	})
+	cfg.Routing.Rules = append([]map[string]any{{
+		"type": "field", "inboundTag": []string{reverseTag(chainID) + "-in"},
+		"network": "tcp", "ip": []string{probeIP}, "outboundTag": "fixture-probe",
+	}}, cfg.Routing.Rules...)
 	raw, err = json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -161,6 +192,14 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	defer conn.Close()
 	if !echoConn(conn, []byte("TCP over reverse")) {
 		t.Fatal("TCP echo did not traverse the reverse tunnel")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, status, ip, err := portal.probeReverse(ctx, chainID, revision, probeURL); err != nil || status != http.StatusOK || ip != fixtureExitIP {
+		t.Fatalf("reverse probe got status %d with exit %q: %v", status, ip, err)
+	}
+	if _, _, ip, err := portal.probeReverse(ctx, chainID, "superseded", probeURL); err == nil || ip != "" {
+		t.Fatalf("reverse probe accepted a superseded configuration, exit %q: %v", ip, err)
 	}
 
 	udp, err := xraycore.DialUDP(context.Background(), client)

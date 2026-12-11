@@ -1,11 +1,73 @@
 package coreadapter
 
 import (
+	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/netip"
+	"strings"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
+	xoutbound "github.com/xtls/xray-core/features/outbound"
+	vlessinbound "github.com/xtls/xray-core/proxy/vless/inbound"
 )
+
+const reverseProbeURL = "https://api.ipify.org"
+
+func (c *xrayCore) ProbeReverse(ctx context.Context, chainID, revision string) (int64, int, string, error) {
+	return c.probeReverse(ctx, chainID, revision, reverseProbeURL)
+}
+
+func (c *xrayCore) probeReverse(ctx context.Context, chainID, revision, url string) (int64, int, string, error) {
+	c.mu.Lock()
+	inst := c.inst
+	applied := false
+	for _, row := range c.lastReverse {
+		if row.ID == chainID && row.InboundID != "" && row.Enabled && row.UUID != "" {
+			applied = revision == fmt.Sprintf("%x", sha256.Sum256([]byte(row.UUID)))
+			break
+		}
+	}
+	c.mu.Unlock()
+	if inst == nil {
+		return 0, 0, "", fmt.Errorf("xray %w", ErrCoreNotRunning)
+	}
+	if !applied {
+		return 0, 0, "", errors.New("reverse tunnel configuration is not applied")
+	}
+
+	tag := reverseTag(chainID)
+	manager, _ := inst.GetFeature(xoutbound.ManagerType()).(xoutbound.Manager)
+	if manager == nil {
+		return 0, 0, "", errors.New("xray outbound manager unavailable")
+	}
+	if _, ok := manager.GetHandler(tag).(*vlessinbound.Reverse); !ok {
+		return 0, 0, "", errors.New("reverse tunnel is disconnected")
+	}
+
+	// The forced outbound is the portal's live reverse handler. Xray fails the
+	// dial if the handler disappears instead of using the default outbound.
+	var exitIP string
+	latency, status, err := probeHTTP(ctx, http.MethodGet, url, xrayProbeDialer(inst, tag), func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+		if err != nil {
+			return err
+		}
+		ip, err := netip.ParseAddr(strings.TrimSpace(string(body)))
+		if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+			return errors.New("probe target did not return a public IPv4 address")
+		}
+		exitIP = ip.String()
+		return nil
+	})
+	return latency, status, exitIP, err
+}
 
 func reverseTag(id string) string { return "nodemgt-reverse-" + id }
 
