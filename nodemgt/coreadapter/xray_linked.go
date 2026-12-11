@@ -770,7 +770,38 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 		"outbounds": obs,
 	}
 	if len(c.dohServers) > 0 {
-		cfg["dns"] = map[string]any{"servers": c.dohServers}
+		const dnsTag = "nodemgt-doh"
+		servers := make([]any, 0, len(c.dohServers)+1)
+		routedDoH := false
+		for _, address := range c.dohServers {
+			// Xray gives localhost priority for local hostnames. Match those
+			// names with the configured DoH servers first as well.
+			servers = append(servers, map[string]any{
+				"address": address,
+				"domains": []string{"regexp:^.+$"},
+			})
+			routedDoH = routedDoH || strings.HasPrefix(address, "https://")
+		}
+		cfg["dns"] = map[string]any{"servers": append(servers, "localhost"), "tag": dnsTag}
+		if routedDoH {
+			directTag := dnsTag + "-direct"
+			for slices.ContainsFunc(obs, func(ob map[string]any) bool { return ob["tag"] == directTag }) {
+				directTag += "-"
+			}
+			// Keep configured routing precedence. The default path resolves
+			// the resolver hostname with system DNS to avoid a recursive lookup.
+			cfg["outbounds"] = append(obs, map[string]any{
+				"tag":      directTag,
+				"protocol": "freedom",
+				"settings": map[string]any{
+					"domainStrategy": "AsIs",
+					"finalRules":     []map[string]any{{"action": "allow"}},
+				},
+			})
+			rules = append(rules, map[string]any{
+				"type": "field", "inboundTag": []string{dnsTag}, "outboundTag": directTag,
+			})
+		}
 	}
 	balancers, observatory := xrayBalancers(outbounds)
 	if len(rules) > 0 || len(balancers) > 0 {

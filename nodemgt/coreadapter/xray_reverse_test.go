@@ -320,7 +320,7 @@ func TestXrayReverseConfigUsesNodeDNSAndDialStack(t *testing.T) {
 		ID: "home", Enabled: true, UUID: vlessBob, Address: "2001:db8::8", Port: 443,
 		PublicKey: publicKey, SNI: "audit.test", ShortID: "abcd", Fingerprint: "chrome",
 	}})
-	doh := []string{"https+local://223.5.5.5/dns-query", "https+local://223.6.6.6/dns-query"}
+	doh := []string{"https://dns.alidns.com/dns-query", "https+local://223.6.6.6/dns-query"}
 	core.SetXrayDoH(doh)
 	for _, test := range []struct {
 		stack    string
@@ -344,7 +344,8 @@ func TestXrayReverseConfigUsesNodeDNSAndDialStack(t *testing.T) {
 			}
 			var config struct {
 				DNS struct {
-					Servers []string `json:"servers"`
+					Servers []json.RawMessage `json:"servers"`
+					Tag     string            `json:"tag"`
 				} `json:"dns"`
 				Outbounds []struct {
 					Tag      string `json:"tag"`
@@ -361,12 +362,32 @@ func TestXrayReverseConfigUsesNodeDNSAndDialStack(t *testing.T) {
 			if err := json.Unmarshal(raw, &config); err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(config.DNS.Servers, doh) {
-				t.Fatalf("unexpected Xray DNS: %v", config.DNS.Servers)
+			if len(config.DNS.Servers) != len(doh)+1 || string(config.DNS.Servers[len(doh)]) != `"localhost"` {
+				t.Fatalf("Xray system DNS must follow the configured DoH servers: %s", config.DNS.Servers)
+			}
+			for i, address := range doh {
+				var server struct {
+					Address string   `json:"address"`
+					Domains []string `json:"domains"`
+				}
+				if err := json.Unmarshal(config.DNS.Servers[i], &server); err != nil {
+					t.Fatal(err)
+				}
+				if server.Address != address || !slices.Equal(server.Domains, []string{"regexp:^.+$"}) {
+					t.Fatalf("unexpected DoH server %d: %s", i, config.DNS.Servers[i])
+				}
+			}
+			if config.DNS.Tag != "nodemgt-doh" ||
+				!bytes.Contains(raw, []byte(`"inboundTag":["nodemgt-doh"],"outboundTag":"nodemgt-doh-direct"`)) {
+				t.Fatalf("missing default route for DoH lookups: %s", raw)
 			}
 			gotDial, gotExit := false, false
 			for _, row := range config.Outbounds {
 				switch row.Tag {
+				case "nodemgt-doh-direct":
+					if row.Settings.DomainStrategy != "AsIs" {
+						t.Fatalf("DoH resolver hostnames must use the system resolver: %s", raw)
+					}
 				case reverseTag("home") + "-dial":
 					gotDial = row.Settings.Address == "2001:db8::8"
 				case reverseTag("home") + "-direct":
