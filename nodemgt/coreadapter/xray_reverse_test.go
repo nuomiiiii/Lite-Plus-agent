@@ -411,3 +411,31 @@ func TestXrayReverseConfigUsesNodeDNSAndDialStack(t *testing.T) {
 		t.Fatal("clearing node DoH should restore Xray's default DNS")
 	}
 }
+
+func TestXrayReverseDialAllowsPublicHostname(t *testing.T) {
+	core := newXrayCore()
+	_, publicKey := realityKeys(t)
+	core.SetReverseForwarding([]v2.ReverseForward{{
+		ID: "home", Enabled: true, UUID: vlessBob, Address: "Entry.Example.com.", Port: 443,
+		PublicKey: publicKey, SNI: "audit.test", ShortID: "abcd", Fingerprint: "chrome",
+	}})
+	raw, err := core.configJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := xraycore.LoadConfig("json", bytes.NewReader(raw)); err != nil {
+		t.Fatalf("Xray rejected a public hostname dial: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`"address":"entry.example.com"`)) {
+		t.Fatalf("hostname was not kept: %s", raw)
+	}
+	for _, host := range []string{"localhost", "node.local", "metadata.google.internal"} {
+		core.SetReverseForwarding([]v2.ReverseForward{{
+			ID: "home", Enabled: true, UUID: vlessBob, Address: host, Port: 443,
+			PublicKey: publicKey, SNI: "audit.test", ShortID: "abcd", Fingerprint: "chrome",
+		}})
+		if _, err := core.configJSON(); err == nil {
+			t.Fatalf("dial host %s should be rejected", host)
+		}
+	}
+}

@@ -118,6 +118,37 @@ func probeReverseExitIP(ctx context.Context, url string, dial func(context.Conte
 
 func reverseTag(id string) string { return "nodemgt-reverse-" + id }
 
+func reverseDialAddress(raw string) (string, bool) {
+	if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+		if ip.Zone() != "" || ip.Is4In6() {
+			return "", false
+		}
+		return ip.String(), true
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if host == "" || len(host) > 253 || strings.ContainsAny(host, " \t/\\@:") {
+		return "", false
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
+		return "", false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return "", false
+	}
+	for _, label := range labels {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+				return "", false
+			}
+		}
+	}
+	return host, true
+}
+
 func reverseHomeActive(rows []v2.ReverseForward) bool {
 	for _, row := range rows {
 		if row.InboundID == "" && row.Enabled {
@@ -145,15 +176,15 @@ func xrayReverseForwarding(rows []v2.ReverseForward, inboundTags map[string][]st
 		if !row.Enabled {
 			continue
 		}
-		address, err := netip.ParseAddr(row.Address)
-		if err != nil || address.Zone() != "" || address.Is4In6() || row.Port <= 0 || row.Port > 65535 || row.UUID == "" || row.SNI == "" || row.PublicKey == "" || row.Fingerprint == "" {
+		address, ok := reverseDialAddress(row.Address)
+		if !ok || row.Port <= 0 || row.Port > 65535 || row.UUID == "" || row.SNI == "" || row.PublicKey == "" || row.Fingerprint == "" {
 			return nil, nil, fmt.Errorf("invalid VLESS reverse dial settings for %s", row.ID)
 		}
 		ingress, egress := tag+"-in", tag+"-direct"
 		outbounds = append(outbounds, map[string]any{
 			"tag": tag + "-dial", "protocol": "vless",
 			"settings": map[string]any{
-				"address": row.Address, "port": row.Port, "id": row.UUID,
+				"address": address, "port": row.Port, "id": row.UUID,
 				"encryption": "none", "flow": row.Flow,
 				"reverse": map[string]any{"tag": ingress},
 			},
