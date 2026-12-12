@@ -271,6 +271,17 @@ func (c *xrayCore) Presence() []Presence {
 	return rows
 }
 
+// A reverse credential keeps the VLESS listener alive with zero ordinary users.
+// The last removal still needs to reach Xray's UserManager.
+func (c *xrayCore) inboundActiveLocked(in InboundSpec, users []UserSpec) bool {
+	if inboundHasActiveUsers(in, users, true) {
+		return true
+	}
+	return in.ID != "" && slices.ContainsFunc(c.reverse, func(row v2.ReverseForward) bool {
+		return row.InboundID == in.ID && row.Enabled && row.UUID != ""
+	})
+}
+
 func (c *xrayCore) matchesBuiltTopologyLocked(nextUsers []UserSpec) bool {
 	if c.inst == nil || len(c.inbounds) == 0 {
 		return true
@@ -280,7 +291,7 @@ func (c *xrayCore) matchesBuiltTopologyLocked(nextUsers []UserSpec) bool {
 		if identityFront(in, c.builtUsers) != identityFront(in, nextLive) ||
 			coreOwnedTLS(in, c.builtUsers) != coreOwnedTLS(in, nextLive) ||
 			policyExitNeeded(in, c.builtUsers, true) != policyExitNeeded(in, nextLive, true) ||
-			inboundHasActiveUsers(in, c.builtUsers, true) != inboundHasActiveUsers(in, nextLive, true) {
+			c.inboundActiveLocked(in, c.builtUsers) != c.inboundActiveLocked(in, nextLive) {
 			return false
 		}
 	}
@@ -333,8 +344,8 @@ func (c *xrayCore) tryDynamicUserSyncLocked(nextUsers []UserSpec) bool {
 			policyExitNeeded(in, builtLive, true) != policyExitNeeded(in, nextLive, true) {
 			return false
 		}
-		wasActive := inboundHasActiveUsers(in, builtLive, true)
-		nowActive := inboundHasActiveUsers(in, nextLive, true)
+		wasActive := c.inboundActiveLocked(in, builtLive)
+		nowActive := c.inboundActiveLocked(in, nextLive)
 		if wasActive != nowActive {
 			return false
 		}
@@ -357,7 +368,7 @@ func (c *xrayCore) tryDynamicUserSyncLocked(nextUsers []UserSpec) bool {
 		}
 	}
 	for _, in := range c.inbounds {
-		if !inboundHasActiveUsers(in, nextLive, true) || identityFront(in, nextLive) {
+		if !c.inboundActiveLocked(in, nextLive) || identityFront(in, nextLive) {
 			continue
 		}
 		specKey := inboundSpecKey(in)
@@ -752,7 +763,7 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 		return nil, 0, nil, err
 	}
 	obs = append(obs, reverseOut...)
-	rules = append(reverseRules, rules...)
+	rules = mergeXrayReverseRules(reverse, listenTags, reverseRules, rules)
 	c.lastInboundTags = builtTags
 	c.policy.setLoopUsers(loopUsers)
 	c.policy.setSkipCoreIP(skipIP)
