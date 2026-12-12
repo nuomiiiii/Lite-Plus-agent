@@ -514,6 +514,22 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 			return false
 		}
 		return true
+	case v2.MethodAgentMCPTransfer:
+		var p v2.MCPTransferParams
+		if err := v2.BindParams(params, &p); err != nil {
+			forgetV2Event(eventID)
+			log.Printf("bad v2 mcp transfer params: %v", err)
+			return false
+		}
+		run, ack := acceptMCPTransfer(p)
+		if run {
+			go executeMCPTransfer(p)
+		}
+		if !ack {
+			forgetV2Event(eventID)
+			return false
+		}
+		return true
 	case v2.MethodAgentPing:
 		var p struct {
 			TaskID uint   `json:"ping_task_id"`

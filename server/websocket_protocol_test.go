@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	pkg_flags "github.com/nuomiiiii/lite-agent/cmd/flags"
+	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 )
 
 func TestV2PullCapabilitiesIncludeRemoteNotTerminal(t *testing.T) {
@@ -101,8 +102,11 @@ func TestV2PullAdvertisesMCPFullOnlyWhenRemoteControlEnabled(t *testing.T) {
 	if !found {
 		t.Fatalf("enabled remote control must advertise mcp_full: %v", caps)
 	}
-	if versions["mcp_full"] != 1 {
-		t.Fatalf("mcp_full version = %d, want 1", versions["mcp_full"])
+	if versions["mcp_full"] != v2.MCPFullVersion {
+		t.Fatalf("mcp_full version = %d, want %d", versions["mcp_full"], v2.MCPFullVersion)
+	}
+	if versions["mcp_full"] < v2.MCPFileTransferVersion {
+		t.Fatalf("mcp_full version = %d, want >= %d", versions["mcp_full"], v2.MCPFileTransferVersion)
 	}
 	foundFirewall := false
 	for _, capability := range caps {

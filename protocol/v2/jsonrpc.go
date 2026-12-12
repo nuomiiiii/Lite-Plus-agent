@@ -20,6 +20,7 @@ const (
 	MethodAgentMCPRenew         = "agent.mcp.renew"
 	MethodAgentMCPRevoke        = "agent.mcp.revoke"
 	MethodAgentMCPFile          = "agent.mcp.file"
+	MethodAgentMCPTransfer      = "agent.mcp.transfer"
 	MethodAgentPing             = "agent.ping"
 	MethodAgentRoute            = "agent.route"
 	MethodAgentMessage          = "agent.message"
@@ -39,10 +40,11 @@ const (
 	MethodAgentFirewallInstall  = "agent.firewall.install"
 	MethodAgentFirewallResult   = "agent.firewall.result"
 
-	CapabilityMCPFull  = "mcp_full"
-	MCPFullVersion     = 1
-	CapabilityFirewall = "firewall"
-	FirewallVersion    = 1
+	CapabilityMCPFull      = "mcp_full"
+	MCPFileTransferVersion = 2
+	MCPFullVersion         = MCPFileTransferVersion
+	CapabilityFirewall     = "firewall"
+	FirewallVersion        = 1
 
 	TaskResultStatusFinished    = "finished"
 	TaskResultStatusInterrupted = "interrupted"
@@ -164,6 +166,23 @@ type MCPFileParams struct {
 	ExpiresAt              string          `json:"expires_at,omitempty"`
 	OperationDeadline      string          `json:"operation_deadline,omitempty"`
 	ExecutionLeaseDeadline string          `json:"execution_lease_deadline,omitempty"`
+}
+
+type MCPTransferParams struct {
+	TaskID                 string `json:"task_id"`
+	TransferID             string `json:"transfer_id"`
+	LeaseID                string `json:"lease_id"`
+	OperationID            string `json:"operation_id"`
+	Direction              string `json:"direction"`
+	Path                   string `json:"path"`
+	Size                   int64  `json:"size,omitempty"`
+	Overwrite              bool   `json:"overwrite,omitempty"`
+	ExpectedSHA256         string `json:"expected_sha256,omitempty"`
+	ChunkBytes             int64  `json:"chunk_bytes"`
+	AgentTicket            string `json:"agent_ticket"`
+	ExpiresAt              string `json:"expires_at,omitempty"`
+	OperationDeadline      string `json:"operation_deadline,omitempty"`
+	ExecutionLeaseDeadline string `json:"execution_lease_deadline,omitempty"`
 }
 
 func NewNotification(method string, params interface{}) []byte {
