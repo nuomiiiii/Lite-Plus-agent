@@ -20,24 +20,33 @@ const (
 
 var controlProbeSem = make(chan struct{}, maxConcurrentControlProbes)
 
-func (r *Runtime) handleTestOutbound(opID, eventID, coreName, tag string, timeoutMS int) {
+type probePayload struct {
+	Core      string `json:"core"`
+	Tag       string `json:"tag"`
+	ChainID   string `json:"chain_id"`
+	Revision  string `json:"revision"`
+	TimeoutMS int    `json:"timeout_ms"`
+}
+
+func (r *Runtime) handleProbe(opID, eventID, kind string, p probePayload) {
 	if r == nil || r.result == nil {
 		return
 	}
-	send := func(status, errMsg string, latencyMS int64, statusCode int) {
+	send := func(status, errMsg string, latencyMS int64, statusCode int, exitIP string) {
 		r.result(v2.MethodNodemgtControlResult, map[string]any{
 			"operation_id": opID,
 			"status":       status,
 			"error":        errMsg,
 			"latency_ms":   latencyMS,
 			"status_code":  statusCode,
+			"exit_ip":      exitIP,
 			"event_id":     eventID,
 		})
 	}
 
-	tag = strings.TrimSpace(tag)
-	if tag == "" {
-		send("failed", "outbound tag is required", 0, 0)
+	p.Tag = strings.TrimSpace(p.Tag)
+	if kind == "testOutbound" && p.Tag == "" {
+		send("failed", "outbound tag is required", 0, 0, "")
 		return
 	}
 
@@ -45,13 +54,13 @@ func (r *Runtime) handleTestOutbound(opID, eventID, coreName, tag string, timeou
 	case controlProbeSem <- struct{}{}:
 		defer func() { <-controlProbeSem }()
 	default:
-		send("failed", "too many concurrent connectivity tests", 0, 0)
+		send("failed", "too many concurrent connectivity tests", 0, 0, "")
 		return
 	}
 
 	timeout := defaultControlProbeTimeout
-	if timeoutMS > 0 {
-		timeout = time.Duration(timeoutMS) * time.Millisecond
+	if p.TimeoutMS > 0 {
+		timeout = time.Duration(p.TimeoutMS) * time.Millisecond
 		if timeout < minControlProbeTimeout {
 			timeout = minControlProbeTimeout
 		}
@@ -63,12 +72,29 @@ func (r *Runtime) handleTestOutbound(opID, eventID, coreName, tag string, timeou
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	latencyMS, statusCode, err := r.probeOutboundAcrossCores(ctx, coreName, tag)
+	var latencyMS int64
+	var statusCode int
+	var exitIP string
+	var err error
+	if kind == v2.ProbeVLESSReverse {
+		latencyMS, statusCode, exitIP, err = r.probeReverse(ctx, p.ChainID, p.Revision)
+	} else {
+		latencyMS, statusCode, err = r.probeOutboundAcrossCores(ctx, p.Core, p.Tag)
+	}
 	if err != nil {
-		send("failed", err.Error(), latencyMS, statusCode)
+		send("failed", err.Error(), latencyMS, statusCode, "")
 		return
 	}
-	send("applied", "", latencyMS, statusCode)
+	send("applied", "", latencyMS, statusCode, exitIP)
+}
+
+func (r *Runtime) probeReverse(ctx context.Context, chainID, revision string) (int64, int, string, error) {
+	for _, core := range r.cores {
+		if prober, ok := core.(coreadapter.ReverseProber); ok {
+			return prober.ProbeReverse(ctx, chainID, revision)
+		}
+	}
+	return 0, 0, "", errors.New("xray core does not support reverse probes")
 }
 
 func isProbeCoreMissErr(err error) bool {

@@ -270,7 +270,7 @@ func TestXrayLiveSocksUDPSurvivesOversizedDatagramAndContinuesServing(t *testing
 		"outbounds": [{"protocol": "freedom", "tag": "direct"}]
 	}`, socksPort)
 	p := newPolicyEngine()
-	inst, err := startXrayInstance([]byte(rawCfg), p)
+	inst, err := startXrayInstance(context.Background(), []byte(rawCfg), p)
 	if err != nil {
 		t.Fatal(err)
 	}

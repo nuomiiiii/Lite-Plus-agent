@@ -45,6 +45,11 @@ type OutboundProber interface {
 	ProbeOutbound(ctx context.Context, tag string) (latencyMS int64, statusCode int, err error)
 }
 
+// ReverseProber tests the active portal side of a managed reverse tunnel.
+type ReverseProber interface {
+	ProbeReverse(ctx context.Context, chainID, revision string) (latencyMS int64, statusCode int, exitIP string, err error)
+}
+
 func normalizeProbeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -63,6 +68,15 @@ func probeViaDialer(
 	ctx context.Context,
 	probeURL string,
 	dial func(ctx context.Context, network, addr string) (net.Conn, error),
+) (int64, int, error) {
+	return probeHTTP(ctx, http.MethodHead, probeURL, dial, nil)
+}
+
+func probeHTTP(
+	ctx context.Context,
+	method, probeURL string,
+	dial func(ctx context.Context, network, addr string) (net.Conn, error),
+	validate func(*http.Response) error,
 ) (int64, int, error) {
 	ctx, cancel := normalizeProbeContext(ctx)
 	defer cancel()
@@ -85,7 +99,7 @@ func probeViaDialer(
 		},
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, probeURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, probeURL, nil)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -106,6 +120,9 @@ func probeViaDialer(
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
 		return elapsed, resp.StatusCode, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	if validate != nil {
+		return elapsed, resp.StatusCode, validate(resp)
 	}
 	return elapsed, resp.StatusCode, nil
 }
@@ -244,7 +261,11 @@ func (c *xrayCore) ProbeOutbound(ctx context.Context, tag string) (int64, int, e
 	if isBlackhole {
 		return 0, 0, errors.New("blackhole outbound rejects traffic")
 	}
-	return probeViaDialer(ctx, chainProbeURL, func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+	return probeViaDialer(ctx, chainProbeURL, xrayProbeDialer(inst, tag))
+}
+
+func xrayProbeDialer(inst *xraycore.Instance, tag string) func(context.Context, string, string) (net.Conn, error) {
+	return func(dialCtx context.Context, network, addr string) (net.Conn, error) {
 		dest, err := xnet.ParseDestination(network + ":" + addr)
 		if err != nil {
 			return nil, err
@@ -253,5 +274,5 @@ func (c *xrayCore) ProbeOutbound(ctx context.Context, tag string) (int64, int, e
 		dialCtx = session.ContextWithContent(dialCtx, content)
 		dialCtx = session.SetForcedOutboundTagToContext(dialCtx, tag)
 		return xraycore.Dial(dialCtx, inst, dest)
-	})
+	}
 }

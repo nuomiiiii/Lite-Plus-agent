@@ -45,6 +45,9 @@ var v2BasePullCapabilities = []string{"exec", "ping", "route", "message", "event
 func currentV2PullCapabilities() ([]string, map[string]int) {
 	caps := append([]string(nil), v2BasePullCapabilities...)
 	versions := map[string]int{}
+	if vlessReverseAvailable() {
+		caps = append(caps, v2.CapabilityVLESSReverse)
+	}
 	if pkg_flags.RemoteControlEnabled() {
 		caps = append(caps, v2.CapabilityMCPFull)
 		versions[v2.CapabilityMCPFull] = v2.MCPFullVersion
