@@ -198,6 +198,36 @@ func xrayReverseForwarding(rows []v2.ReverseForward, inboundTags map[string][]st
 	return outbounds, rules, nil
 }
 
+// Xray uses the first matching rule. Only user overrides scoped to an active
+// portal may precede its reverse fallback. Keep the block guard in place for
+// broken credentials, and leave unrelated rules in their original order.
+func mergeXrayReverseRules(rows []v2.ReverseForward, inboundTags map[string][]string, reverseRules, rules []map[string]any) []map[string]any {
+	if len(reverseRules) == 0 {
+		return rules
+	}
+	portals := make(map[string]bool)
+	for _, row := range rows {
+		if row.InboundID != "" && row.Enabled && row.UUID != "" {
+			for _, tag := range inboundTags[row.InboundID] {
+				portals[tag] = true
+			}
+		}
+	}
+	ordered := make([]map[string]any, 0, len(reverseRules)+len(rules))
+	rest := rules[:0]
+	for _, rule := range rules {
+		users, _ := rule["user"].([]string)
+		tags, _ := rule["inboundTag"].([]string)
+		if len(users) > 0 && len(tags) > 0 && portals[tags[0]] {
+			ordered = append(ordered, rule)
+		} else {
+			rest = append(rest, rule)
+		}
+	}
+	ordered = append(ordered, reverseRules...)
+	return append(ordered, rest...)
+}
+
 func xrayReverseEgress(dialStack string) map[string]any {
 	strategy := "ForceIP"
 	if preference := xrayDomainStrategy(dialStack); preference != "" {

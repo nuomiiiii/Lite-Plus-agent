@@ -15,7 +15,9 @@ import (
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 	xraycore "github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/proxy"
 )
 
 func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) {
@@ -45,7 +47,12 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	portal.SetReverseForwarding([]v2.ReverseForward{{
 		ID: chainID, InboundID: "portal", Enabled: true, UUID: vlessBob, Flow: vision,
 	}})
-	portal.StageUsers([]UserSpec{{ID: "alice", UUID: vlessAlice, Flow: vision}})
+	blocked := UserSpec{ID: "blocked", UUID: "05cc93c9-f3ea-46ae-98e2-4350a48d20bc", Flow: vision}
+	portal.SetForwarding(nil, []RouteSpec{
+		{ID: chainID, Enabled: true, Priority: -2147483648, RuleJSON: `{"inbound_id":"portal","outbound_id":"block"}`},
+		{ID: "override", Enabled: true, Priority: -10, RuleJSON: `{"inbound_id":"portal","outbound_id":"block","user_ids":["blocked"]}`},
+	})
+	portal.StageUsers([]UserSpec{{ID: "alice", UUID: vlessAlice, Flow: vision}, blocked})
 	if err := portal.Start(context.Background(), []InboundSpec{portalInbound}); err != nil {
 		t.Fatal(err)
 	}
@@ -122,6 +129,7 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	}
 
 	portal.StageUsers([]UserSpec{
+		blocked,
 		{ID: "alice", UUID: vlessAlice, Flow: vision},
 		{ID: "carol", UUID: "8feb6d33-be33-4b11-8fd1-1ba8af64e35c", Flow: vision},
 	})
@@ -209,6 +217,14 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	if !echoConn(conn, []byte("TCP over reverse")) {
 		t.Fatal("TCP echo did not traverse the reverse tunnel")
 	}
+	// Use the same reachable target to distinguish user policy from a dead tunnel.
+	if deniedClient, deniedConn, err := xrayDial(port, blocked.UUID, vision, "reality", publicKey, "", net.JoinHostPort(testIP, tcpPort)); err == nil {
+		defer deniedClient.Close()
+		defer deniedConn.Close()
+		if echoConn(deniedConn, []byte("blocked")) {
+			t.Fatal("reverse fallback shadowed the user block")
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, status, ip, err := portal.probeReverse(ctx, chainID, revision, probeURL); err != nil || status != http.StatusOK || ip != fixtureExitIP {
@@ -251,6 +267,49 @@ func TestXrayReverseStartsWithoutListenersAndBlocksPrivateTargets(t *testing.T) 
 	}
 	if snapshots := portal.TakeSnapshots(); totalUser(snapshots, "alice") == 0 || totalUser(snapshots, vlessBob) != 0 {
 		t.Fatal("reverse traffic was not attributed to the regular user")
+	}
+}
+
+func TestXrayReverseFirstAndLastUser(t *testing.T) {
+	ctx := context.Background()
+	c := newXrayCore()
+	defer c.Stop()
+	key, _ := realityKeys(t)
+	stream, err := json.Marshal(map[string]any{
+		"network": "tcp", "security": "reality",
+		"realitySettings": map[string]any{
+			"target": "127.0.0.1:443", "serverNames": []string{"audit.test"},
+			"privateKey": key, "shortIds": []string{"abcd"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := []InboundSpec{{
+		ID: "entry", Core: "xray", Listen: "127.0.0.1", Port: freePort(t),
+		Protocol: "vless", StreamJSON: string(stream),
+	}}
+	c.SetReverseForwarding([]v2.ReverseForward{{ID: "home", InboundID: "entry", Enabled: true, UUID: vlessBob}})
+	if err := c.Start(ctx, specs); err != nil {
+		t.Fatal(err)
+	}
+	inst := c.inst
+	handler, err := inst.GetFeature(inbound.ManagerType()).(inbound.Manager).GetHandler(ctx, "entry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := unwrapXrayInbound(handler.(proxy.GetInbound).GetInbound()).(proxy.UserManager)
+	for _, users := range [][]UserSpec{{{ID: "alice", UUID: vlessAlice}}, nil} {
+		c.StageUsers(users)
+		if err := c.Start(ctx, specs); err != nil {
+			t.Fatal(err)
+		}
+		if c.inst != inst {
+			t.Fatalf("portal restarted with %d ordinary users", len(users))
+		}
+		if (manager.GetUser(ctx, "alice") != nil) != (len(users) > 0) {
+			t.Fatalf("live user list out of sync with %d ordinary users", len(users))
+		}
 	}
 }
 
