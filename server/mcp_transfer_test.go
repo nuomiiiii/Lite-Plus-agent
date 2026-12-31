@@ -1830,6 +1830,7 @@ func TestMCPTransferDownloadEarly503AsyncBodyReadNoRace(t *testing.T) {
 }
 
 func TestMCPTransferDownloadDetectsOverwriteGrowthAndPathSwap(t *testing.T) {
+	var renameDenied atomic.Bool
 	for idx, tc := range []struct {
 		name   string
 		mutate func(t *testing.T, dir, src string)
@@ -1869,6 +1870,10 @@ func TestMCPTransferDownloadDetectsOverwriteGrowthAndPathSwap(t *testing.T) {
 					return
 				}
 				if err := os.Rename(other, src); err != nil {
+					if runtime.GOOS == "windows" && os.IsPermission(err) {
+						renameDenied.Store(true)
+						return
+					}
 					t.Errorf("rename replacement: %v", err)
 				}
 			},
@@ -1899,7 +1904,7 @@ func TestMCPTransferDownloadDetectsOverwriteGrowthAndPathSwap(t *testing.T) {
 					w.WriteHeader(http.StatusOK)
 				case "/api/clients/transfers/" + transferID + "/complete":
 					completeCalled.Store(true)
-					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"state":"ready"}`))
 				case "/api/clients/transfers/" + transferID + "/fail":
 					var body struct {
 						Error string `json:"error"`
@@ -1928,6 +1933,12 @@ func TestMCPTransferDownloadDetectsOverwriteGrowthAndPathSwap(t *testing.T) {
 			}
 			executeMCPTransfer(params)
 
+			if renameDenied.Load() {
+				if !completeCalled.Load() || failReason.Load() != nil {
+					t.Fatal("unchanged file should complete when Windows denies replacement")
+				}
+				return
+			}
 			if completeCalled.Load() {
 				t.Fatalf("%s: /complete must not be called after source file mutation", tc.name)
 			}
@@ -1936,5 +1947,24 @@ func TestMCPTransferDownloadDetectsOverwriteGrowthAndPathSwap(t *testing.T) {
 				t.Fatalf("%s: fail reason = %q, want source file changed", tc.name, reason)
 			}
 		})
+	}
+}
+
+func TestMCPTransferUploadAmbiguousCompleteThenForbidden(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"MCP disabled"}`))
+	}))
+	defer srv.Close()
+	setupMCPTransferTestEnv(t, srv)
+	params := v2.MCPTransferParams{TransferID: "tr_0000000000000000000000ab", Direction: "upload", AgentTicket: "mca_confirm"}
+	outcome, err := postMCPTransferComplete(t.Context(), params, 0, sha256Hex(nil))
+	if attempts.Load() < 2 || outcome != completeOutcomeIndeterminate || err == nil {
+		t.Fatalf("attempts=%d outcome=%v err=%v", attempts.Load(), outcome, err)
 	}
 }

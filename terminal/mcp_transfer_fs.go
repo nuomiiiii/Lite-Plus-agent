@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 )
 
 // MaxMCPTransferFileSize matches the per-file size cap enforced by Lite's HTTP
@@ -14,6 +16,9 @@ import (
 const MaxMCPTransferFileSize = maxFileTransferSize
 
 var stageUploadRenameFn = os.Rename
+
+// A pending rollback owns the destination until the server decision is settled.
+var stagedUploadTargets sync.Map
 
 // SetStageUploadRenameHookForTest overrides os.Rename used during upload
 // staging/rollback and returns a restore function. For tests only.
@@ -63,6 +68,7 @@ func (e *UploadRollbackError) Unwrap() error {
 // cancel/rejection.
 type StagedMCPTransferUpload struct {
 	target     string
+	key        string
 	backupPath string
 	existed    bool
 	done       bool
@@ -84,12 +90,22 @@ func (s *StagedMCPTransferUpload) BackupPath() string {
 	return s.backupPath
 }
 
+// Preserve releases the destination without changing either file when the
+// server could not confirm whether the upload completed.
+func (s *StagedMCPTransferUpload) Preserve() {
+	if s == nil || s.done {
+		return
+	}
+	s.done = true
+	stagedUploadTargets.Delete(s.key)
+}
+
 // Commit finalizes the staged replacement by removing any preserved backup.
 func (s *StagedMCPTransferUpload) Commit() error {
 	if s == nil || s.done {
 		return nil
 	}
-	s.done = true
+	defer s.Preserve()
 	if s.backupPath == "" {
 		return nil
 	}
@@ -106,7 +122,7 @@ func (s *StagedMCPTransferUpload) Rollback() error {
 	if s == nil || s.done {
 		return nil
 	}
-	s.done = true
+	defer s.Preserve()
 	if !s.existed {
 		if err := os.Remove(s.target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return &UploadRollbackError{
@@ -251,7 +267,20 @@ func ValidateMCPTransferUploadTarget(target string, overwrite bool) (fs.FileMode
 // while keeping a same-directory backup of any replaced file until Commit or
 // Rollback is called. If moving tempPath into place fails and restoring the
 // backup also fails, *UploadRollbackError is returned with Target and BackupPath.
-func StageMCPTransferUploadFile(tempPath, target string, overwrite bool) (*StagedMCPTransferUpload, error) {
+func StageMCPTransferUploadFile(tempPath, target string, overwrite bool) (staged *StagedMCPTransferUpload, err error) {
+	key := filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	if _, busy := stagedUploadTargets.LoadOrStore(key, struct{}{}); busy {
+		return nil, errors.New("another upload is committing to this destination")
+	}
+	defer func() {
+		if err != nil {
+			stagedUploadTargets.Delete(key)
+		}
+	}()
+
 	if isFilesystemRoot(target) {
 		return nil, errors.New("filesystem roots cannot be overwritten")
 	}
@@ -269,7 +298,7 @@ func StageMCPTransferUploadFile(tempPath, target string, overwrite bool) (*Stage
 				return nil, err
 			}
 		}
-		return &StagedMCPTransferUpload{target: target, existed: false}, nil
+		return &StagedMCPTransferUpload{target: target, key: key}, nil
 	}
 	if statErr != nil {
 		return nil, statErr
@@ -298,6 +327,7 @@ func StageMCPTransferUploadFile(tempPath, target string, overwrite bool) (*Stage
 	}
 	return &StagedMCPTransferUpload{
 		target:     target,
+		key:        key,
 		backupPath: backupPath,
 		existed:    true,
 	}, nil

@@ -500,6 +500,7 @@ func runMCPTransferUpload(ctx context.Context, taskID string, params v2.MCPTrans
 		// confirmation (e.g. persistent 5xx or network outage): server may
 		// already be completed, so preserve both target and backup and do NOT
 		// roll back or report /fail.
+		staged.Preserve()
 		return &mcpTransferCommitUncertainError{
 			Target:     staged.Target(),
 			BackupPath: staged.BackupPath(),
@@ -1030,16 +1031,14 @@ func sendSingleMCPTransferComplete(
 	if retryable {
 		return completeOutcomeIndeterminate, true, classified
 	}
+	// A proxy or a disabled service may reject a retry even after the first
+	// request committed. Only an explicit terminal state resolves that ambiguity.
+	if isRetryOrConfirm && !isAuthoritativeIncompleteState(state) {
+		return completeOutcomeIndeterminate, false, classified
+	}
 	var termErr *mcpTransferTerminalHTTPError
 	if errors.As(classified, &termErr) {
 		termErr.State = state
-		// On retry/confirmation after an earlier ambiguous attempt, only an
-		// explicit non-completed state (cancelled/revoked/expired/failed) or
-		// 403 proves the transfer did not complete; a bare 404/410 without state
-		// (e.g. after server restart or retention expiry) remains indeterminate.
-		if isRetryOrConfirm && statusCode != http.StatusForbidden && !isAuthoritativeIncompleteState(state) {
-			return completeOutcomeIndeterminate, false, termErr
-		}
 		return completeOutcomeRejectedTerminal, false, termErr
 	}
 	return completeOutcomeRejectedClient, false, classified

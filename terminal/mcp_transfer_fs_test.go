@@ -196,8 +196,13 @@ func TestOpenMCPTransferDownloadFileAndVerifyUnchanged(t *testing.T) {
 	}
 	_ = os.Chtimes(replacement, future, future)
 	if err := os.Rename(replacement, regular); err != nil {
-		_ = df2.Close()
-		t.Fatal(err)
+		if runtime.GOOS != "windows" || !os.IsPermission(err) {
+			_ = df2.Close()
+			t.Fatal(err)
+		}
+		// Windows may deny replacing an open file. Compare the same open
+		// handle against the replacement path to exercise the identity check.
+		df2.Path = replacement
 	}
 	if err := df2.VerifyUnchanged(); err == nil {
 		_ = df2.Close()
@@ -273,5 +278,43 @@ func TestStageUploadRestoreFailureReturnsUploadRollbackError(t *testing.T) {
 	backupData, readErr := os.ReadFile(rbErr.BackupPath)
 	if readErr != nil || string(backupData) != "precious-original" {
 		t.Fatalf("backup file must be preserved intact, err=%v data=%q", readErr, string(backupData))
+	}
+}
+
+func TestStagedMCPTransferUploadReservesOnlyItsDestination(t *testing.T) {
+	dir := t.TempDir()
+	stage := func(name, dest string) (*StagedMCPTransferUpload, error) {
+		t.Helper()
+		tmp := filepath.Join(dir, name)
+		if err := os.WriteFile(tmp, []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return StageMCPTransferUploadFile(tmp, filepath.Join(dir, dest), true)
+	}
+	first, err := stage("first", "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Preserve()
+	if _, err := stage("overlap", "target"); err == nil {
+		t.Fatal("overlapping upload replaced an unconfirmed file")
+	}
+	other, err := stage("other", "second-target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	first.Preserve()
+	next, err := stage("next", "target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(first.Target()); err != nil || string(data) != "first" {
+		t.Fatalf("preserved file = %q, err = %v", data, err)
 	}
 }
