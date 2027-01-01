@@ -273,3 +273,53 @@ func TestMCPFileCancelledWhileWaitingDoesNotWrite(t *testing.T) {
 		t.Fatalf("cancelled write created %s", target)
 	}
 }
+
+func TestMCPFileRejectsStreamingDownload(t *testing.T) {
+	directory := t.TempDir()
+	target := filepath.Join(directory, "stream.bin")
+	if err := os.WriteFile(target, []byte("streaming-payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leaseID := "ls_reject_stream_download"
+	t.Cleanup(func() { CloseMCPFileSession(leaseID) })
+
+	payload, _ := json.Marshal(map[string]any{
+		"type": "file.download",
+		"id":   "dl_stream",
+		"path": target,
+	})
+	if _, err := ExecuteMCPFileForLease(context.Background(), leaseID, payload); err == nil {
+		t.Fatal("expected ExecuteMCPFileForLease to reject streaming file.download")
+	}
+	session := getMCPFileSession(leaseID)
+	session.manager.mu.Lock()
+	active := session.manager.activeDownloads
+	session.manager.mu.Unlock()
+	if active != 0 {
+		t.Fatalf("rejected file.download leaked activeDownloads=%d", active)
+	}
+}
+
+func TestMCPFileCancelledContextDoesNotCreateSession(t *testing.T) {
+	leaseID := "ls_cancelled_no_session"
+	t.Cleanup(func() { CloseMCPFileSession(leaseID) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	payload, _ := json.Marshal(map[string]any{
+		"type": "file.list",
+		"id":   "list-cancelled",
+		"path": t.TempDir(),
+	})
+	if _, err := ExecuteMCPFileForLease(ctx, leaseID, payload); err == nil {
+		t.Fatal("expected cancelled context to return an error")
+	}
+
+	mcpFileMu.Lock()
+	_, exists := mcpFileSessions[mcpFileLeaseKey(leaseID)]
+	mcpFileMu.Unlock()
+	if exists {
+		t.Fatalf("cancelled ExecuteMCPFileForLease leaked session for %q", leaseID)
+	}
+}

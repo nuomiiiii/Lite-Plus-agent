@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,36 +25,68 @@ import (
 )
 
 type Runtime struct {
-	opMu          sync.Mutex
-	mu            sync.Mutex
-	dir           string
-	certs         *certstore.Store
-	geo           *geostore.Store
-	cores         []coreadapter.Core
-	users         []coreadapter.UserSpec
-	denied        map[string]struct{}
-	expiredDenied map[string]struct{}
-	quotaDenied   map[string]struct{}
-	usageSync     map[string]*userUsageSync
-	lastSnap      json.RawMessage
-	ops           opLog
-	quota         *quota.Ledger
-	cancel        context.CancelFunc
-	result        func(method string, params any)
-	sender        func(method string, params any) error
-	geoBusy       atomic.Bool
+	opMu                sync.Mutex
+	flushMu             sync.Mutex
+	pendingFileMu       sync.Mutex
+	mu                  sync.Mutex
+	dir                 string
+	certs               *certstore.Store
+	geo                 *geostore.Store
+	cores               []coreadapter.Core
+	users               []coreadapter.UserSpec
+	denied              map[string]struct{}
+	expiredDenied       map[string]struct{}
+	quotaDenied         map[string]struct{}
+	usageSync           map[string]*userUsageSync
+	resetGen            map[string]uint64
+	lastNodeUUID        string
+	lastAckedOps        map[string]struct{}
+	sendingBatchID      string
+	sendingUserID       string
+	sendingRawBytes     int64
+	sendingAlreadyAcked bool
+	sendingReset        bool
+	lastSnap            json.RawMessage
+	ops                 opLog
+	cancel              context.CancelFunc
+	result              func(method string, params any)
+	sender              func(method string, params any) error
+	geoBusy             atomic.Bool
 }
 
 type sentUsageBatch struct {
-	BatchID string    `json:"batch_id"`
-	Bytes   int64     `json:"bytes"`
-	SentAt  time.Time `json:"sent_at"`
+	BatchID string
+	Bytes   int64
+	SentAt  time.Time
 }
 
 type userUsageSync struct {
-	BaseUsed   int64            `json:"base_used"`
-	ResetCycle string           `json:"reset_cycle"`
-	InFlight   []sentUsageBatch `json:"in_flight"`
+	BaseUsed   int64
+	ResetCycle string
+	InFlight   []sentUsageBatch
+}
+
+func (r *Runtime) bumpResetGenLocked(userID string) {
+	if userID == "" {
+		return
+	}
+	if r.resetGen == nil {
+		r.resetGen = map[string]uint64{}
+	}
+	r.resetGen[userID]++
+}
+
+func (r *Runtime) snapshotResetGen() map[string]uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.resetGen) == 0 {
+		return nil
+	}
+	snap := make(map[string]uint64, len(r.resetGen))
+	for k, v := range r.resetGen {
+		snap[k] = v
+	}
+	return snap
 }
 
 const maxSentUsageRetention = 30 * time.Minute
@@ -81,18 +114,17 @@ type opLog struct {
 	Applied             map[string]int `json:"applied"`
 }
 
-type pendingUsage struct {
-	BatchID string `json:"batch_id"`
-	Items   []struct {
-		UserID string `json:"user_id"`
-		Bytes  int64  `json:"bytes"`
-	} `json:"items"`
-}
-
-func mergeUsageItems(snaps []coreadapter.Snapshot) []struct {
+type pendingUsageItem struct {
 	UserID string `json:"user_id"`
 	Bytes  int64  `json:"bytes"`
-} {
+}
+
+type pendingUsage struct {
+	BatchID string             `json:"batch_id"`
+	Items   []pendingUsageItem `json:"items"`
+}
+
+func mergeUsageItems(snaps []coreadapter.Snapshot) []pendingUsageItem {
 	byUser := map[string]int64{}
 	order := make([]string, 0, len(snaps))
 	for _, snap := range snaps {
@@ -105,15 +137,9 @@ func mergeUsageItems(snaps []coreadapter.Snapshot) []struct {
 		byUser[snap.UserID] += snap.Bytes
 	}
 	sort.Strings(order)
-	items := make([]struct {
-		UserID string `json:"user_id"`
-		Bytes  int64  `json:"bytes"`
-	}, 0, len(order))
+	items := make([]pendingUsageItem, 0, len(order))
 	for _, id := range order {
-		items = append(items, struct {
-			UserID string `json:"user_id"`
-			Bytes  int64  `json:"bytes"`
-		}{UserID: id, Bytes: byUser[id]})
+		items = append(items, pendingUsageItem{UserID: id, Bytes: byUser[id]})
 	}
 	return items
 }
@@ -143,7 +169,6 @@ func Start(configFile string, result func(method string, params any)) (*Runtime,
 		expiredDenied: map[string]struct{}{},
 		quotaDenied:   map[string]struct{}{},
 		usageSync:     map[string]*userUsageSync{},
-		quota:         quota.New(),
 		ops:           opLog{Applied: map[string]int{}},
 		cancel:        cancel,
 		result:        result,
@@ -377,70 +402,124 @@ func (r *Runtime) applySnapshotMode(payload json.RawMessage, mode snapshotMode) 
 	return r.applySnapshotModeLocked(payload, mode)
 }
 
+func isTrafficResetForUser(opID, userID string, masterUsed int64) bool {
+	if masterUsed != 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(opID)
+	if !strings.HasPrefix(trimmed, "traffic-reset:") {
+		return false
+	}
+	rest := strings.TrimPrefix(trimmed, "traffic-reset:")
+	if targetUser, _, hasColon := strings.Cut(rest, ":"); hasColon {
+		return targetUser == userID
+	}
+	return true
+}
+
 func (r *Runtime) applySnapshotModeLocked(payload json.RawMessage, mode snapshotMode) error {
 	return r.applySnapshotModeWithOpLocked(payload, mode, "")
 }
 
-func (r *Runtime) reconcileMasterUsedLocked(nodeUUID string, ackedOps map[string]struct{}, opID string, mode snapshotMode, userID string, masterUsed int64, resetCycle string, now time.Time) int64 {
-	if r.usageSync == nil {
+func (r *Runtime) reconcileMasterUsedLocked(nodeUUID string, ackedOps map[string]struct{}, opID string, mode snapshotMode, userID string, masterUsed int64, resetCycle string, now time.Time) (int64, bool) {
+	return r.reconcileMasterUsedOptLocked(nodeUUID, ackedOps, opID, mode, userID, masterUsed, resetCycle, now, true)
+}
+
+func (r *Runtime) reconcileMasterUsedOptLocked(nodeUUID string, ackedOps map[string]struct{}, opID string, mode snapshotMode, userID string, masterUsed int64, resetCycle string, now time.Time, commit bool) (int64, bool) {
+	if commit && r.usageSync == nil {
 		r.usageSync = map[string]*userUsageSync{}
 	}
-	st := r.usageSync[userID]
+	var st *userUsageSync
+	if r.usageSync != nil {
+		st = r.usageSync[userID]
+	}
 	if st == nil {
-		r.usageSync[userID] = &userUsageSync{
-			BaseUsed:   masterUsed,
-			ResetCycle: resetCycle,
+		resetOp := mode != snapInternalReload && isTrafficResetForUser(opID, userID, masterUsed)
+		if commit {
+			r.usageSync[userID] = &userUsageSync{
+				BaseUsed:   masterUsed,
+				ResetCycle: resetCycle,
+			}
+			if resetOp {
+				r.bumpResetGenLocked(userID)
+				if r.sendingBatchID != "" && r.sendingUserID == userID {
+					r.sendingReset = true
+				}
+			}
 		}
-		return masterUsed
+		return masterUsed, resetOp
 	}
 	cutoff := now.Add(-maxSentUsageRetention)
-	pruned := st.InFlight[:0]
+	pruned := make([]sentUsageBatch, 0, len(st.InFlight))
 	for _, b := range st.InFlight {
 		if b.Bytes > 0 && (b.SentAt.IsZero() || b.SentAt.After(cutoff)) {
 			pruned = append(pruned, b)
 		}
 	}
-	st.InFlight = pruned
+	if commit {
+		st.InFlight = pruned
+	}
+
+	if mode == snapInternalReload {
+		var unconfirmed int64
+		for _, b := range pruned {
+			unconfirmed += b.Bytes
+		}
+		return masterUsed + unconfirmed, false
+	}
+
+	cycleChanged := resetCycle != "" && resetCycle != st.ResetCycle
+	resetOp := isTrafficResetForUser(opID, userID, masterUsed)
+	if cycleChanged || resetOp {
+		if commit {
+			r.bumpResetGenLocked(userID)
+			if r.sendingBatchID != "" && r.sendingUserID == userID {
+				r.sendingReset = true
+			}
+			st.InFlight = nil
+			st.BaseUsed = masterUsed
+			st.ResetCycle = resetCycle
+		}
+		return masterUsed, true
+	}
 
 	if strings.TrimSpace(nodeUUID) != "" {
-		kept := st.InFlight[:0]
+		kept := make([]sentUsageBatch, 0, len(pruned))
 		var unconfirmed int64
-		for _, b := range st.InFlight {
+		for _, b := range pruned {
 			if _, ok := ackedOps[usageDedupOpID(nodeUUID, b.BatchID, userID)]; ok {
 				continue
 			}
 			kept = append(kept, b)
 			unconfirmed += b.Bytes
 		}
-		st.InFlight = kept
-		st.BaseUsed = masterUsed
-		st.ResetCycle = resetCycle
-		return masterUsed + unconfirmed
-	}
-
-	if mode == snapInternalReload {
-		var unconfirmed int64
-		for _, b := range st.InFlight {
-			unconfirmed += b.Bytes
+		if commit {
+			st.InFlight = kept
+			st.BaseUsed = masterUsed
+			st.ResetCycle = resetCycle
 		}
-		return masterUsed + unconfirmed
+		return masterUsed + unconfirmed, false
 	}
 
-	cycleChanged := resetCycle != "" && resetCycle != st.ResetCycle
-	resetOp := strings.HasPrefix(strings.TrimSpace(opID), "traffic-reset:")
 	rolledBack := masterUsed < st.BaseUsed
-	if cycleChanged || resetOp || rolledBack {
-		st.InFlight = nil
-		st.BaseUsed = masterUsed
-		st.ResetCycle = resetCycle
-		return masterUsed
+	if rolledBack {
+		if commit {
+			r.bumpResetGenLocked(userID)
+			if r.sendingBatchID != "" && r.sendingUserID == userID {
+				r.sendingReset = true
+			}
+			st.InFlight = nil
+			st.BaseUsed = masterUsed
+			st.ResetCycle = resetCycle
+		}
+		return masterUsed, true
 	}
 
 	delta := masterUsed - st.BaseUsed
 	rem := delta
-	kept := st.InFlight[:0]
+	kept := make([]sentUsageBatch, 0, len(pruned))
 	var unconfirmed int64
-	for _, b := range st.InFlight {
+	for _, b := range pruned {
 		if rem >= b.Bytes {
 			rem -= b.Bytes
 			continue
@@ -452,10 +531,12 @@ func (r *Runtime) reconcileMasterUsedLocked(nodeUUID string, ackedOps map[string
 		kept = append(kept, b)
 		unconfirmed += b.Bytes
 	}
-	st.InFlight = kept
-	st.BaseUsed = masterUsed
-	st.ResetCycle = resetCycle
-	return masterUsed + unconfirmed
+	if commit {
+		st.InFlight = kept
+		st.BaseUsed = masterUsed
+		st.ResetCycle = resetCycle
+	}
+	return masterUsed + unconfirmed, false
 }
 
 func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode snapshotMode, opID string) error {
@@ -492,6 +573,7 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			Status            string     `json:"status"`
 			QuotaBytes        int64      `json:"quota_bytes"`
 			UsedBytes         int64      `json:"used_bytes"`
+			TrafficMultiplier *float64   `json:"traffic_multiplier,omitempty"`
 			TrafficResetCycle string     `json:"traffic_reset_cycle"`
 			RateLimitBps      int64      `json:"rate_limit_bps"`
 			DeviceLimit       int        `json:"device_limit"`
@@ -513,139 +595,23 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			CertPath string `json:"cert_path"`
 			KeyPath  string `json:"key_path"`
 		} `json:"certs"`
-		DialStack       string              `json:"dial_stack"`
-		XrayDoH         []string            `json:"xray_doh,omitempty"`
-		ReverseForwards []v2.ReverseForward `json:"reverse_forwards,omitempty"`
+		DialStack         string              `json:"dial_stack"`
+		TrafficMultiplier *float64            `json:"traffic_multiplier,omitempty"`
+		XrayDoH           []string            `json:"xray_doh,omitempty"`
+		ReverseForwards   []v2.ReverseForward `json:"reverse_forwards,omitempty"`
 	}
 	if err := json.Unmarshal(payload, &snap); err != nil {
 		return err
 	}
-	ackedOps := make(map[string]struct{}, len(snap.AckedUsageOps))
-	for _, op := range snap.AckedUsageOps {
-		if op != "" {
-			ackedOps[op] = struct{}{}
-		}
-	}
-	now := time.Now().UTC()
-	var users []coreadapter.UserSpec
-	r.mu.Lock()
-	if r.denied == nil {
-		r.denied = map[string]struct{}{}
-	}
-	if r.expiredDenied == nil {
-		r.expiredDenied = map[string]struct{}{}
-	}
-	if r.quotaDenied == nil {
-		r.quotaDenied = map[string]struct{}{}
-	}
-	for _, u := range snap.Users {
-		effectiveMasterUsed := r.reconcileMasterUsedLocked(snap.NodeUUID, ackedOps, opID, mode, u.ID, u.UsedBytes, u.TrafficResetCycle, now)
-		expiredNow := u.Status == "expired" || (u.ExpiresAt != nil && !u.ExpiresAt.After(now))
-		spec := coreadapter.UserSpec{
-			ID:           u.ID,
-			Username:     strings.TrimSpace(u.Username),
-			QuotaBytes:   u.QuotaBytes,
-			UsedBytes:    effectiveMasterUsed,
-			RateLimitBps: u.RateLimitBps,
-			DeviceLimit:  u.DeviceLimit,
-			Disabled:     u.Status == "disabled" || expiredNow,
-			Expired:      expiredNow,
-			Flow:         u.Flow,
-			ExpiresAt:    u.ExpiresAt,
-			InboundIDs:   append([]string(nil), u.InboundIDs...),
-		}
-		if spec.InboundIDs == nil {
-			spec.InboundIDs = []string{}
-		}
-		for _, c := range u.Credentials {
-			if !c.Enabled {
-				continue
-			}
-			if c.ExpiresAt != nil && !c.ExpiresAt.After(now) {
-				continue
-			}
-			spec.UUID = c.UUID
-			spec.Password = c.Secret
-			spec.CredExpiresAt = c.ExpiresAt
-			if spec.Password == "" {
-				spec.Password = c.UUID
-			}
-			break
-		}
-		if spec.UUID == "" && spec.Password == "" {
-			continue
-		}
-		if _, ok := r.expiredDenied[spec.ID]; ok {
-			if mode == snapInternalReload || spec.Disabled || spec.Expired {
-				spec.Expired = true
-				spec.Disabled = true
-			} else {
-				delete(r.expiredDenied, spec.ID)
-			}
-		} else if spec.Expired {
-			r.expiredDenied[spec.ID] = struct{}{}
-		}
-		if _, ok := r.denied[spec.ID]; ok {
-			if mode != snapApplyConfig || spec.Disabled || spec.Expired {
-				spec.Disabled = true
-			} else {
-				delete(r.denied, spec.ID)
-			}
-		}
-		hasQuotaRoom := spec.QuotaBytes <= 0 || spec.UsedBytes < spec.QuotaBytes
-		if _, ok := r.quotaDenied[spec.ID]; ok {
-			if mode == snapInternalReload {
-				spec.Disabled = true
-			} else if !spec.Disabled && !spec.Expired && hasQuotaRoom {
-				delete(r.quotaDenied, spec.ID)
-			} else {
-				spec.Disabled = true
-			}
-		} else if !hasQuotaRoom {
-			r.quotaDenied[spec.ID] = struct{}{}
-			spec.Disabled = true
-		}
-		users = append(users, spec)
-		r.quota.Configure(spec.ID, spec.QuotaBytes, spec.UsedBytes)
-	}
-	r.users = users
-	r.mu.Unlock()
-	certsByID := map[string]string{}
-	keepFiles := map[string]struct{}{}
-	for _, cert := range snap.Certs {
-		if cert.ID != "" {
-			certsByID[cert.ID] = cert.Domain
-		}
-		if strings.TrimSpace(cert.CertPath) != "" && strings.TrimSpace(cert.KeyPath) != "" && strings.TrimSpace(cert.Domain) != "" {
-			r.certs.BindFile(cert.ID, cert.Domain, cert.CertPath, cert.KeyPath)
-			keepFiles[cert.Domain] = struct{}{}
-		}
-	}
-	r.certs.UnbindMissing(keepFiles)
 	var inbounds []coreadapter.InboundSpec
 	for _, in := range snap.Inbounds {
 		if !in.Enabled {
 			continue
 		}
-		spec := coreadapter.InboundSpec{
+		inbounds = append(inbounds, coreadapter.InboundSpec{
 			ID: in.ID, Core: in.Core, Listen: in.Listen, Port: in.Port, Protocol: in.Protocol,
 			StreamJSON: in.StreamJSON, SettingsJSON: in.SettingsJSON,
-		}
-		var settings struct {
-			CertID string `json:"cert_id"`
-		}
-		_ = json.Unmarshal([]byte(in.SettingsJSON), &settings)
-		domain := certsByID[settings.CertID]
-		if domain != "" {
-			if tlsCfg, _, err := r.certs.TLSConfig(domain); err == nil && tlsCfg != nil && len(tlsCfg.Certificates) > 0 {
-				spec.TLS = tlsCfg
-				if pem, key, err := r.certs.PEM(domain); err == nil {
-					spec.CertPEM = string(pem)
-					spec.KeyPEM = string(key)
-				}
-			}
-		}
-		inbounds = append(inbounds, spec)
+		})
 	}
 	var outs []coreadapter.OutboundSpec
 	for _, row := range snap.Outbounds {
@@ -666,6 +632,8 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 	}) {
 		cores = append(cores, "xray")
 	}
+	// Ensure geo assets before mutating in-memory security/usage state so a
+	// transient download error never strips r.denied or discards pending usage.
 	if len(cores) > 0 {
 		if geosite, geoip := coreadapter.CollectGeo(rts); len(geosite) > 0 || len(geoip) > 0 {
 			if err := r.geo.Ensure(ctx, geosite, geoip, cores...); err != nil {
@@ -673,7 +641,172 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			}
 		}
 	}
+	ackedOps := make(map[string]struct{}, len(snap.AckedUsageOps))
+	for _, op := range snap.AckedUsageOps {
+		if op != "" {
+			ackedOps[op] = struct{}{}
+		}
+	}
+	now := time.Now().UTC()
+	buildUsers := func(commit bool) (users []coreadapter.UserSpec, ackSendingUser string, ackSendingRaw int64, resetUsers []string) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if commit {
+			if strings.TrimSpace(snap.NodeUUID) != "" {
+				r.lastNodeUUID = snap.NodeUUID
+				r.lastAckedOps = ackedOps
+				if r.sendingBatchID != "" && r.sendingUserID != "" && r.sendingRawBytes > 0 && !r.sendingAlreadyAcked {
+					if _, ok := ackedOps[usageDedupOpID(snap.NodeUUID, r.sendingBatchID, r.sendingUserID)]; ok {
+						r.sendingAlreadyAcked = true
+						ackSendingUser = r.sendingUserID
+						ackSendingRaw = r.sendingRawBytes
+					}
+				}
+			}
+			if r.denied == nil {
+				r.denied = map[string]struct{}{}
+			}
+			if r.expiredDenied == nil {
+				r.expiredDenied = map[string]struct{}{}
+			}
+			if r.quotaDenied == nil {
+				r.quotaDenied = map[string]struct{}{}
+			}
+		}
+		for _, u := range snap.Users {
+			effectiveMasterUsed, didReset := r.reconcileMasterUsedOptLocked(snap.NodeUUID, ackedOps, opID, mode, u.ID, u.UsedBytes, u.TrafficResetCycle, now, commit)
+			if didReset {
+				resetUsers = append(resetUsers, u.ID)
+			}
+			expiredNow := u.Status == "expired" || (u.ExpiresAt != nil && !u.ExpiresAt.After(now))
+			multPtr := u.TrafficMultiplier
+			if multPtr == nil && snap.TrafficMultiplier != nil {
+				v := quota.NormalizeMultiplier(*snap.TrafficMultiplier)
+				multPtr = &v
+			}
+			spec := coreadapter.UserSpec{
+				ID:                u.ID,
+				Username:          strings.TrimSpace(u.Username),
+				QuotaBytes:        u.QuotaBytes,
+				UsedBytes:         effectiveMasterUsed,
+				TrafficMultiplier: multPtr,
+				RateLimitBps:      u.RateLimitBps,
+				DeviceLimit:       u.DeviceLimit,
+				Disabled:          u.Status == "disabled" || expiredNow,
+				Expired:           expiredNow,
+				Flow:              u.Flow,
+				ExpiresAt:         u.ExpiresAt,
+				InboundIDs:        append([]string(nil), u.InboundIDs...),
+			}
+			if spec.InboundIDs == nil {
+				spec.InboundIDs = []string{}
+			}
+			for _, c := range u.Credentials {
+				if !c.Enabled {
+					continue
+				}
+				if c.ExpiresAt != nil && !c.ExpiresAt.After(now) {
+					continue
+				}
+				spec.UUID = c.UUID
+				spec.Password = c.Secret
+				spec.CredExpiresAt = c.ExpiresAt
+				if spec.Password == "" {
+					spec.Password = c.UUID
+				}
+				break
+			}
+			if spec.UUID == "" && spec.Password == "" {
+				continue
+			}
+			if _, ok := r.expiredDenied[spec.ID]; ok {
+				if mode == snapInternalReload || spec.Disabled || spec.Expired {
+					spec.Expired = true
+					spec.Disabled = true
+				} else if commit {
+					delete(r.expiredDenied, spec.ID)
+				}
+			} else if spec.Expired && commit {
+				r.expiredDenied[spec.ID] = struct{}{}
+			}
+			if _, ok := r.denied[spec.ID]; ok {
+				if mode != snapApplyConfig || spec.Disabled || spec.Expired {
+					spec.Disabled = true
+				} else if commit {
+					delete(r.denied, spec.ID)
+				}
+			}
+			hasQuotaRoom := spec.QuotaBytes <= 0 || spec.UsedBytes < spec.QuotaBytes
+			if _, ok := r.quotaDenied[spec.ID]; ok {
+				if mode == snapInternalReload {
+					spec.Disabled = true
+				} else if !spec.Disabled && !spec.Expired && hasQuotaRoom {
+					if commit {
+						delete(r.quotaDenied, spec.ID)
+					}
+				} else {
+					spec.Disabled = true
+				}
+			} else if !hasQuotaRoom {
+				if commit {
+					r.quotaDenied[spec.ID] = struct{}{}
+				}
+				spec.Disabled = true
+			}
+			users = append(users, spec)
+		}
+		if commit {
+			activeIDs := make(map[string]struct{}, len(users))
+			for _, u := range users {
+				activeIDs[u.ID] = struct{}{}
+			}
+			for id := range r.usageSync {
+				if _, ok := activeIDs[id]; !ok {
+					delete(r.usageSync, id)
+				}
+			}
+			r.users = users
+			if r.sendingReset && !r.sendingAlreadyAcked && r.sendingUserID != "" && r.sendingRawBytes > 0 {
+				r.sendingAlreadyAcked = true
+				ackSendingUser = r.sendingUserID
+				ackSendingRaw = r.sendingRawBytes
+			}
+		}
+		return users, ackSendingUser, ackSendingRaw, resetUsers
+	}
+	// Preview user specs without mutating r.denied/r.usageSync/disk so a failed
+	// core.Start never strips admin revocations or discards pending usage.
+	users, _, _, _ := buildUsers(false)
+	certsByID := map[string]string{}
+	keepFiles := map[string]struct{}{}
+	for _, cert := range snap.Certs {
+		if cert.ID != "" {
+			certsByID[cert.ID] = cert.Domain
+		}
+		if strings.TrimSpace(cert.CertPath) != "" && strings.TrimSpace(cert.KeyPath) != "" && strings.TrimSpace(cert.Domain) != "" {
+			r.certs.BindFile(cert.ID, cert.Domain, cert.CertPath, cert.KeyPath)
+			keepFiles[cert.Domain] = struct{}{}
+		}
+	}
+	r.certs.UnbindMissing(keepFiles)
+	for i := range inbounds {
+		var settings struct {
+			CertID string `json:"cert_id"`
+		}
+		_ = json.Unmarshal([]byte(inbounds[i].SettingsJSON), &settings)
+		domain := certsByID[settings.CertID]
+		if domain != "" {
+			if tlsCfg, _, err := r.certs.TLSConfig(domain); err == nil && tlsCfg != nil && len(tlsCfg.Certificates) > 0 {
+				inbounds[i].TLS = tlsCfg
+				if pem, key, err := r.certs.PEM(domain); err == nil {
+					inbounds[i].CertPEM = string(pem)
+					inbounds[i].KeyPEM = string(key)
+				}
+			}
+		}
+	}
 	var firstErr error
+	startedCores := make([]coreadapter.Core, 0, len(r.cores))
 	for _, core := range r.cores {
 		if setter, ok := core.(interface{ SetReverseForwarding([]v2.ReverseForward) }); ok {
 			setter.SetReverseForwarding(snap.ReverseForwards)
@@ -695,19 +828,55 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			StageUsers([]coreadapter.UserSpec)
 		}); ok {
 			stager.StageUsers(users)
-		} else if err := core.ApplyUsers(users); err != nil && firstErr == nil {
+		} else if err := core.ApplyUsers(users); err != nil {
 			firstErr = err
+			break
 		}
 		if err := core.Start(ctx, inbounds); err != nil {
 			log.Printf("nodemgt core %s start: %v", core.Name(), err)
-			if firstErr == nil {
-				firstErr = err
+			firstErr = err
+			break
+		}
+		startedCores = append(startedCores, core)
+	}
+	if len(startedCores) > 0 && firstErr != nil && mode != snapInternalReload {
+		r.mu.Lock()
+		prevSnap := append(json.RawMessage(nil), r.lastSnap...)
+		r.mu.Unlock()
+		if len(prevSnap) > 0 {
+			_ = r.applySnapshotModeWithOpLocked(prevSnap, snapInternalReload, "")
+		} else {
+			for _, core := range startedCores {
+				_ = core.Stop()
 			}
 		}
 	}
 	notifyLiveInbounds(coresHaveLiveInbounds(r.cores))
 	if firstErr != nil {
 		return firstErr
+	}
+	users, ackSendingUser, ackSendingRaw, resetUsers := buildUsers(true)
+	if ackSendingUser != "" && ackSendingRaw > 0 {
+		r.ackUsageItem(ackSendingUser, ackSendingRaw)
+	}
+	if len(resetUsers) > 0 {
+		for _, uid := range resetUsers {
+			r.discardUserUsage(uid)
+		}
+		r.prunePendingUsageUsers(resetUsers)
+		// Bump resetGen again after discarding core counters and pruning disk so
+		// any concurrent FlushUsage that sampled resetGen before discard/prune
+		// observes a higher generation and skips those pre-reset bytes.
+		r.mu.Lock()
+		for _, uid := range resetUsers {
+			r.bumpResetGenLocked(uid)
+		}
+		r.mu.Unlock()
+		// Re-sync policy engines now that unacked core counters for reset users
+		// have been discarded, immediately clearing any local quota-full block.
+		for _, core := range r.cores {
+			_ = core.ApplyUsers(users)
+		}
 	}
 	if err := atomicWrite(r.snapshotPath(), payload); err != nil {
 		return err
@@ -841,6 +1010,8 @@ func (r *Runtime) restore() error {
 }
 
 func (r *Runtime) expireUsers() {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
 	now := time.Now().UTC()
 	var ids []string
 	r.mu.Lock()
@@ -875,14 +1046,31 @@ func (r *Runtime) expireUsers() {
 	}
 }
 
-func (r *Runtime) commitSentUsageItem(batchID string, item struct {
-	UserID string `json:"user_id"`
-	Bytes  int64  `json:"bytes"`
-}) {
+func (r *Runtime) commitSentUsageItem(batchID string, item pendingUsageItem) {
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
 
 	r.mu.Lock()
+	alreadyAckedBySnap := r.sendingBatchID == batchID && r.sendingUserID == item.UserID && r.sendingAlreadyAcked
+	resetDuringSend := r.sendingBatchID == batchID && r.sendingUserID == item.UserID && r.sendingReset
+	alreadyAckedInOps := false
+	if r.lastNodeUUID != "" && len(r.lastAckedOps) > 0 {
+		_, alreadyAckedInOps = r.lastAckedOps[usageDedupOpID(r.lastNodeUUID, batchID, item.UserID)]
+	}
+	if r.sendingBatchID == batchID && r.sendingUserID == item.UserID {
+		r.sendingBatchID = ""
+		r.sendingUserID = ""
+		r.sendingRawBytes = 0
+		r.sendingAlreadyAcked = false
+		r.sendingReset = false
+	}
+	if alreadyAckedBySnap || alreadyAckedInOps || resetDuringSend {
+		r.mu.Unlock()
+		if !alreadyAckedBySnap {
+			r.ackUsageItem(item.UserID, item.Bytes)
+		}
+		return
+	}
 	if r.usageSync == nil {
 		r.usageSync = map[string]*userUsageSync{}
 	}
@@ -898,15 +1086,23 @@ func (r *Runtime) commitSentUsageItem(batchID string, item struct {
 		st = &userUsageSync{BaseUsed: base}
 		r.usageSync[item.UserID] = st
 	}
+	var mult float64 = 1
+	for i := range r.users {
+		if r.users[i].ID == item.UserID {
+			mult = r.users[i].EffectiveTrafficMultiplier()
+			break
+		}
+	}
+	billed := quota.ScaleBytes(item.Bytes, mult)
 	st.InFlight = append(st.InFlight, sentUsageBatch{
 		BatchID: batchID,
-		Bytes:   item.Bytes,
+		Bytes:   billed,
 		SentAt:  time.Now().UTC(),
 	})
 	r.mu.Unlock()
 
 	r.ackUsageItem(item.UserID, item.Bytes)
-	r.applyFlushedUsageItem(item)
+	r.applyFlushedUsageItem(pendingUsageItem{UserID: item.UserID, Bytes: billed})
 }
 
 func (r *Runtime) ackUsageItem(userID string, bytes int64) {
@@ -923,34 +1119,40 @@ func (r *Runtime) ackUsageItem(userID string, bytes int64) {
 	}
 }
 
-func (r *Runtime) applyFlushedUsageItem(item struct {
-	UserID string `json:"user_id"`
-	Bytes  int64  `json:"bytes"`
-}) {
+func (r *Runtime) discardUserUsage(userID string) {
+	if userID == "" {
+		return
+	}
+	for _, core := range r.cores {
+		if discarder, ok := core.(interface {
+			DiscardUserUsage(string)
+		}); ok {
+			discarder.DiscardUserUsage(userID)
+			continue
+		}
+		if acker, ok := core.(interface {
+			AcknowledgeUsageItem(string, int64) int64
+		}); ok {
+			acker.AcknowledgeUsageItem(userID, math.MaxInt64)
+		}
+	}
+}
+
+func (r *Runtime) applyFlushedUsageItem(item pendingUsageItem) {
 	var exhausted bool
 	r.mu.Lock()
 	if r.quotaDenied == nil {
 		r.quotaDenied = map[string]struct{}{}
 	}
-	found := false
 	for i := range r.users {
 		if r.users[i].ID == item.UserID {
-			found = true
 			r.users[i].UsedBytes += item.Bytes
 			limit := r.users[i].QuotaBytes
-			r.quota.Configure(item.UserID, limit, r.users[i].UsedBytes)
 			if limit > 0 && r.users[i].UsedBytes >= limit {
 				r.users[i].Disabled = true
 				r.quotaDenied[item.UserID] = struct{}{}
 				exhausted = true
 			}
-		}
-	}
-	if !found {
-		used, limit, ok := r.quota.Add(item.UserID, item.Bytes)
-		if !ok || (limit > 0 && used >= limit) {
-			r.quotaDenied[item.UserID] = struct{}{}
-			exhausted = true
 		}
 	}
 	r.mu.Unlock()
@@ -962,26 +1164,41 @@ func (r *Runtime) applyFlushedUsageItem(item struct {
 	}
 }
 
-func (r *Runtime) enforcePendingQuota(items []struct {
-	UserID string `json:"user_id"`
-	Bytes  int64  `json:"bytes"`
-}) {
-	if len(items) == 0 {
+func (r *Runtime) itemSupersededLocked(batchID, userID string, batchGen map[string]uint64) bool {
+	if r.resetGen != nil && r.resetGen[userID] > batchGen[userID] {
+		return true
+	}
+	if r.lastNodeUUID != "" && len(r.lastAckedOps) > 0 {
+		if _, acked := r.lastAckedOps[usageDedupOpID(r.lastNodeUUID, batchID, userID)]; acked {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runtime) enforcePendingQuota(pending *pendingUsage, batchGen map[string]uint64) {
+	if pending == nil || len(pending.Items) == 0 {
 		return
 	}
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
 	var exhaustedIDs []string
 	r.mu.Lock()
 	if r.quotaDenied == nil {
 		r.quotaDenied = map[string]struct{}{}
 	}
-	for _, item := range items {
+	for _, item := range pending.Items {
 		if item.UserID == "" || item.Bytes <= 0 {
+			continue
+		}
+		if r.itemSupersededLocked(pending.BatchID, item.UserID, batchGen) {
 			continue
 		}
 		for i := range r.users {
 			if r.users[i].ID == item.UserID {
 				limit := r.users[i].QuotaBytes
-				if limit > 0 && r.users[i].UsedBytes+item.Bytes >= limit {
+				billed := quota.ScaleBytes(item.Bytes, r.users[i].EffectiveTrafficMultiplier())
+				if limit > 0 && r.users[i].UsedBytes+billed >= limit {
 					r.users[i].Disabled = true
 					if _, already := r.quotaDenied[item.UserID]; !already {
 						r.quotaDenied[item.UserID] = struct{}{}
@@ -1003,17 +1220,16 @@ func (r *Runtime) enforcePendingQuota(items []struct {
 }
 
 func (r *Runtime) FlushUsage() {
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
+	batchGen := r.snapshotResetGen()
 	pending, _ := r.loadPendingUsage()
 	if pending == nil || len(pending.Items) == 0 {
-		var items []struct {
-			UserID string `json:"user_id"`
-			Bytes  int64  `json:"bytes"`
-		}
 		var snaps []coreadapter.Snapshot
 		for _, core := range r.cores {
 			snaps = append(snaps, core.TakeSnapshots()...)
 		}
-		items = mergeUsageItems(snaps)
+		items := mergeUsageItems(snaps)
 		if len(items) == 0 {
 			r.flushPresence()
 			for _, core := range r.cores {
@@ -1021,14 +1237,22 @@ func (r *Runtime) FlushUsage() {
 			}
 			return
 		}
-		pending = &pendingUsage{BatchID: fmt.Sprintf("%d", time.Now().UnixNano()), Items: items}
-		raw, _ := json.Marshal(pending)
-		if err := atomicWrite(r.pendingUsagePath(), raw); err != nil {
+		batchID := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
+		kept, err := r.savePendingUsageFiltered(batchID, items, batchGen)
+		if err != nil {
 			log.Printf("nodemgt usage persist: %v", err)
 			return
 		}
+		if len(kept) == 0 {
+			r.flushPresence()
+			return
+		}
+		pending = &pendingUsage{
+			BatchID: batchID,
+			Items:   kept,
+		}
 	}
-	r.enforcePendingQuota(pending.Items)
+	r.enforcePendingQuota(pending, batchGen)
 	r.mu.Lock()
 	send := r.sender
 	result := r.result
@@ -1042,12 +1266,32 @@ func (r *Runtime) FlushUsage() {
 	sentCount := 0
 	var sendErr error
 	for _, item := range pending.Items {
+		r.mu.Lock()
+		if r.itemSupersededLocked(pending.BatchID, item.UserID, batchGen) {
+			r.mu.Unlock()
+			r.ackUsageItem(item.UserID, item.Bytes)
+			sentCount++
+			continue
+		}
+		r.sendingBatchID = pending.BatchID
+		r.sendingUserID = item.UserID
+		r.sendingRawBytes = item.Bytes
+		r.sendingAlreadyAcked = false
+		r.sendingReset = false
+		r.mu.Unlock()
 		if send != nil {
 			if err := send(v2.MethodNodemgtUsage, map[string]any{
 				"user_id":  item.UserID,
 				"bytes":    item.Bytes,
 				"batch_id": pending.BatchID,
 			}); err != nil {
+				r.mu.Lock()
+				r.sendingBatchID = ""
+				r.sendingUserID = ""
+				r.sendingRawBytes = 0
+				r.sendingAlreadyAcked = false
+				r.sendingReset = false
+				r.mu.Unlock()
 				sendErr = err
 				break
 			}
@@ -1057,14 +1301,8 @@ func (r *Runtime) FlushUsage() {
 	}
 	if sendErr != nil {
 		log.Printf("nodemgt usage send: %v", sendErr)
-		if sentCount > 0 {
-			pending.Items = append([]struct {
-				UserID string `json:"user_id"`
-				Bytes  int64  `json:"bytes"`
-			}(nil), pending.Items[sentCount:]...)
-			if raw, err := json.Marshal(pending); err == nil {
-				_ = atomicWrite(r.pendingUsagePath(), raw)
-			}
+		if _, err := r.savePendingUsageFiltered(pending.BatchID, pending.Items[sentCount:], batchGen); err != nil {
+			log.Printf("nodemgt usage persist remaining: %v", err)
 		}
 		return
 	}
@@ -1076,7 +1314,7 @@ func (r *Runtime) FlushUsage() {
 			core.AcknowledgeUsage()
 		}
 	}
-	_ = os.Remove(r.pendingUsagePath())
+	r.removePendingUsage()
 }
 
 func (r *Runtime) flushPresence() {
@@ -1149,6 +1387,8 @@ func (r *Runtime) pendingUsagePath() string {
 }
 
 func (r *Runtime) loadPendingUsage() (*pendingUsage, error) {
+	r.pendingFileMu.Lock()
+	defer r.pendingFileMu.Unlock()
 	raw, err := os.ReadFile(r.pendingUsagePath())
 	if err != nil {
 		return nil, err
@@ -1158,6 +1398,93 @@ func (r *Runtime) loadPendingUsage() (*pendingUsage, error) {
 		return nil, err
 	}
 	return &pending, nil
+}
+
+func (r *Runtime) savePendingUsage(pending *pendingUsage) error {
+	raw, err := json.Marshal(pending)
+	if err != nil {
+		return err
+	}
+	r.pendingFileMu.Lock()
+	defer r.pendingFileMu.Unlock()
+	return atomicWrite(r.pendingUsagePath(), raw)
+}
+
+func (r *Runtime) savePendingUsageFiltered(batchID string, items []pendingUsageItem, batchGen map[string]uint64) ([]pendingUsageItem, error) {
+	r.pendingFileMu.Lock()
+	defer r.pendingFileMu.Unlock()
+	r.mu.Lock()
+	kept := make([]pendingUsageItem, 0, len(items))
+	for _, item := range items {
+		if r.itemSupersededLocked(batchID, item.UserID, batchGen) {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	r.mu.Unlock()
+	if len(kept) == 0 {
+		_ = os.Remove(r.pendingUsagePath())
+		return nil, nil
+	}
+	raw, err := json.Marshal(&pendingUsage{BatchID: batchID, Items: kept})
+	if err != nil {
+		return nil, err
+	}
+	if err := atomicWrite(r.pendingUsagePath(), raw); err != nil {
+		return nil, err
+	}
+	return kept, nil
+}
+
+func (r *Runtime) removePendingUsage() {
+	r.pendingFileMu.Lock()
+	defer r.pendingFileMu.Unlock()
+	_ = os.Remove(r.pendingUsagePath())
+}
+
+func (r *Runtime) prunePendingUsageUsers(userIDs []string) {
+	if len(userIDs) == 0 || r.dir == "" {
+		return
+	}
+	drop := make(map[string]struct{}, len(userIDs))
+	for _, id := range userIDs {
+		if id != "" {
+			drop[id] = struct{}{}
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	r.pendingFileMu.Lock()
+	defer r.pendingFileMu.Unlock()
+	raw, err := os.ReadFile(r.pendingUsagePath())
+	if err != nil {
+		return
+	}
+	var pending pendingUsage
+	if err := json.Unmarshal(raw, &pending); err != nil {
+		return
+	}
+	kept := make([]pendingUsageItem, 0, len(pending.Items))
+	changed := false
+	for _, item := range pending.Items {
+		if _, ok := drop[item.UserID]; ok {
+			changed = true
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if !changed {
+		return
+	}
+	if len(kept) == 0 {
+		_ = os.Remove(r.pendingUsagePath())
+		return
+	}
+	pending.Items = kept
+	if next, err := json.Marshal(&pending); err == nil {
+		_ = atomicWrite(r.pendingUsagePath(), next)
+	}
 }
 
 func (r *Runtime) alreadyApplied(opID string) bool {
@@ -1212,9 +1539,8 @@ func (r *Runtime) migrateLegacyTarget(snapshot json.RawMessage) {
 		r.ops.LatestTarget = fp
 		r.ops.LatestTargetVersion = currentTargetFingerprintVersion
 	}
-	st := r.ops
+	raw, _ := json.Marshal(r.ops)
 	r.mu.Unlock()
-	raw, _ := json.Marshal(st)
 	_ = atomicWrite(filepath.Join(r.dir, "op-log.json"), raw)
 }
 
@@ -1226,9 +1552,8 @@ func (r *Runtime) noteTarget(payload json.RawMessage) {
 	r.mu.Lock()
 	r.ops.LatestTarget = fp
 	r.ops.LatestTargetVersion = currentTargetFingerprintVersion
-	st := r.ops
+	raw, _ := json.Marshal(r.ops)
 	r.mu.Unlock()
-	raw, _ := json.Marshal(st)
 	_ = atomicWrite(filepath.Join(r.dir, "op-log.json"), raw)
 }
 
@@ -1258,9 +1583,10 @@ func legacyTargetFingerprintV1(payload json.RawMessage) string {
 
 func targetFingerprint(payload json.RawMessage) string {
 	var snap struct {
-		ReverseForwards []v2.ReverseForward `json:"reverse_forwards,omitempty"`
-		DialStack       string              `json:"dial_stack"`
-		XrayDoH         []string            `json:"xray_doh,omitempty"`
+		ReverseForwards   []v2.ReverseForward `json:"reverse_forwards,omitempty"`
+		DialStack         string              `json:"dial_stack"`
+		XrayDoH           []string            `json:"xray_doh,omitempty"`
+		TrafficMultiplier *float64            `json:"traffic_multiplier,omitempty"`
 		Inbounds        []struct {
 			ID           string `json:"id"`
 			Core         string `json:"core"`
@@ -1286,11 +1612,12 @@ func targetFingerprint(payload json.RawMessage) string {
 			Enabled  bool   `json:"enabled"`
 		} `json:"routes"`
 		Users []struct {
-			ID          string   `json:"id"`
-			Username    string   `json:"username"`
-			Status      string   `json:"status"`
-			InboundIDs  []string `json:"inbound_ids"`
-			Credentials []struct {
+			ID                string   `json:"id"`
+			Username          string   `json:"username"`
+			Status            string   `json:"status"`
+			TrafficMultiplier *float64 `json:"traffic_multiplier,omitempty"`
+			InboundIDs        []string `json:"inbound_ids"`
+			Credentials       []struct {
 				UUID    string `json:"uuid"`
 				Secret  string `json:"secret"`
 				Enabled bool   `json:"enabled"`
@@ -1300,6 +1627,24 @@ func targetFingerprint(payload json.RawMessage) string {
 	if json.Unmarshal(payload, &snap) != nil {
 		return ""
 	}
+	if snap.TrafficMultiplier != nil {
+		m := quota.NormalizeMultiplier(*snap.TrafficMultiplier)
+		if m == 1 {
+			snap.TrafficMultiplier = nil
+		} else {
+			snap.TrafficMultiplier = &m
+		}
+	}
+	for i := range snap.Users {
+		if snap.Users[i].TrafficMultiplier != nil {
+			m := quota.NormalizeMultiplier(*snap.Users[i].TrafficMultiplier)
+			if m == 1 {
+				snap.Users[i].TrafficMultiplier = nil
+			} else {
+				snap.Users[i].TrafficMultiplier = &m
+			}
+		}
+	}
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		return ""
@@ -1307,6 +1652,8 @@ func targetFingerprint(payload json.RawMessage) string {
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
+
+const maxAppliedOpLogEntries = 500
 
 func (r *Runtime) noteApplied(opID string) {
 	if opID == "" {
@@ -1319,9 +1666,16 @@ func (r *Runtime) noteApplied(opID string) {
 	r.ops.LatestSeq++
 	r.ops.Applied[opID] = r.ops.LatestSeq
 	r.ops.LatestID = opID
-	st := r.ops
+	if len(r.ops.Applied) > maxAppliedOpLogEntries {
+		cutoff := r.ops.LatestSeq - maxAppliedOpLogEntries
+		for id, seq := range r.ops.Applied {
+			if seq <= cutoff && id != opID {
+				delete(r.ops.Applied, id)
+			}
+		}
+	}
+	raw, _ := json.Marshal(r.ops)
 	r.mu.Unlock()
-	raw, _ := json.Marshal(st)
 	_ = atomicWrite(filepath.Join(r.dir, "op-log.json"), raw)
 }
 

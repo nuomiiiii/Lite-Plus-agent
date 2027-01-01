@@ -1,20 +1,121 @@
 package quota
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
-func TestAddStopsAtLimit(t *testing.T) {
+func TestLedgerTrafficMultiplier(t *testing.T) {
 	l := New()
-	l.Configure("u", 10, 0)
-	if _, _, ok := l.Add("u", 4); !ok {
-		t.Fatal("4")
+
+	// 2x multiplier: 1000 byte limit allows 500 raw bytes.
+	l.ConfigureWithMultiplier("double", 1000, 0, 2.0)
+	if got := l.Room("double"); got != 500 {
+		t.Fatalf("2x room = %d, want 500", got)
 	}
-	if _, _, ok := l.Add("u", 7); ok {
-		t.Fatal("should reject")
+	used, _, ok := l.Add("double", 400)
+	if !ok || used != 800 {
+		t.Fatalf("2x add 400 -> used=%d ok=%v, want 800 true", used, ok)
 	}
-	if l.Used("u") != 4 {
-		t.Fatalf("used %d", l.Used("u"))
+	if got := l.Room("double"); got != 100 {
+		t.Fatalf("2x remaining room = %d, want 100", got)
 	}
-	if l.Room("u") != 6 {
-		t.Fatalf("room %d", l.Room("u"))
+	if _, _, ok := l.Add("double", 101); ok {
+		t.Fatal("2x add 101 should exceed remaining 200 billed bytes")
+	}
+	if used, _, ok := l.Add("double", 100); !ok || used != 1000 {
+		t.Fatalf("2x add 100 -> used=%d ok=%v, want 1000 true", used, ok)
+	}
+	if got := l.Room("double"); got != 0 {
+		t.Fatalf("2x exhausted room = %d, want 0", got)
+	}
+
+	// 0.5x multiplier: 1000 byte limit allows 2000 raw bytes.
+	l.ConfigureWithMultiplier("half", 1000, 0, 0.5)
+	if got := l.Room("half"); got != 2000 {
+		t.Fatalf("0.5x room = %d, want 2000", got)
+	}
+	if used, _, ok := l.Add("half", 1000); !ok || used != 500 {
+		t.Fatalf("0.5x add 1000 -> used=%d ok=%v, want 500 true", used, ok)
+	}
+
+	// 0x multiplier (free node): never exhausts while used < limit, stays blocked if already exhausted.
+	l.ConfigureWithMultiplier("free", 1000, 100, 0)
+	if got := l.Room("free"); got != -1 {
+		t.Fatalf("0x room = %d, want -1", got)
+	}
+	if used, _, ok := l.Add("free", 50000); !ok || used != 100 {
+		t.Fatalf("0x add 50000 -> used=%d ok=%v, want 100 true", used, ok)
+	}
+	l.ConfigureWithMultiplier("free-exhausted", 1000, 1000, 0)
+	if got := l.Room("free-exhausted"); got != 0 {
+		t.Fatalf("0x already-exhausted room = %d, want 0", got)
+	}
+	if _, _, ok := l.Add("free-exhausted", 10); ok {
+		t.Fatal("0x already-exhausted user should remain blocked")
+	}
+}
+
+func TestLedgerConsumeAndDelete(t *testing.T) {
+	l := New()
+	l.ConfigureWithMultiplier("c1", 1000, 0, 2.0)
+	got, exhausted, ok := l.Consume("c1", 400)
+	if !ok || exhausted || got != 400 {
+		t.Fatalf("consume 400 -> got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	}
+	got, exhausted, ok = l.Consume("c1", 200)
+	if !ok || !exhausted || got != 100 {
+		t.Fatalf("consume remaining 100 -> got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	}
+	if got, exhausted, ok := l.Consume("c1", 10); ok || !exhausted || got != 0 {
+		t.Fatalf("post-exhaustion consume -> got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	}
+	l.Delete("c1")
+	if got := l.Room("c1"); got != -1 {
+		t.Fatalf("after Delete, room=%d want -1", got)
+	}
+}
+
+func TestLedgerOverflowAndFractionalSmallChunks(t *testing.T) {
+	l := New()
+
+	// Huge quota with low multiplier must NOT overflow float64->int64 into MinInt64 lockout.
+	l.ConfigureWithMultiplier("huge-low", 1e17, 0, 0.01)
+	allowed, exhausted, ok := l.Consume("huge-low", 1000)
+	if !ok || exhausted || allowed != 1000 {
+		t.Fatalf("huge-low consume: allowed=%d exhausted=%v ok=%v", allowed, exhausted, ok)
+	}
+	if room := l.Room("huge-low"); room != math.MaxInt64 {
+		t.Fatalf("huge-low room=%d want MaxInt64", room)
+	}
+
+	// Near MaxInt64 limit with 2x multiplier must NOT wrap signed int64.
+	l.ConfigureWithMultiplier("max-limit", math.MaxInt64, 1, 2.0)
+	allowed, _, ok = l.Consume("max-limit", math.MaxInt64)
+	if !ok || allowed <= 0 {
+		t.Fatalf("max-limit consume failed: allowed=%d ok=%v", allowed, ok)
+	}
+	if used := l.Used("max-limit"); used < 0 || used > math.MaxInt64 {
+		t.Fatalf("max-limit wrapped negative: used=%d", used)
+	}
+
+	// Small chunks at 0.01x must accumulate fractional carry and eventually exhaust quota (no 0-rounding bypass).
+	l.ConfigureWithMultiplier("tiny-chunks", 2, 0, 0.01)
+	var totalRaw int64
+	for i := 0; i < 300; i++ {
+		got, ex, ok := l.Consume("tiny-chunks", 1)
+		if !ok {
+			break
+		}
+		totalRaw += got
+		if ex {
+			break
+		}
+	}
+	if totalRaw != 200 {
+		t.Fatalf("0.01x tiny chunks allowed %d raw bytes for 2-byte limit, want 200", totalRaw)
+	}
+	if l.Used("tiny-chunks") != 2 {
+		t.Fatalf("0.01x used=%d want 2", l.Used("tiny-chunks"))
 	}
 }

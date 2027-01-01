@@ -31,7 +31,7 @@ func TestSingBoxBuildConfigMetersCoreOwnedNotFrontOrExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, tag := range []string{"hy2", "tuic", "ss", "trojan", "vmess"} {
+	for _, tag := range []string{"hy2", "tuic", "ss", "trojan", "vmess", "anytls"} {
 		if !c.policy.meterCoreTag(tag) {
 			t.Fatalf("%s has no front or policy exit and must be metered in-core", tag)
 		}
@@ -41,9 +41,6 @@ func TestSingBoxBuildConfigMetersCoreOwnedNotFrontOrExit(t *testing.T) {
 	}
 	if c.policy.meterCoreTag("vless-ws") {
 		t.Fatal("vless ws authenticates on the policy front and must not also be core-metered")
-	}
-	if c.policy.meterCoreTag("anytls") {
-		t.Fatal("anytls reality uses the policy SOCKS exit and must not double-count")
 	}
 }
 

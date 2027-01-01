@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"log"
+	"runtime"
 	"strings"
 	"time"
 
@@ -116,6 +117,17 @@ func applyRuntimeConfig(config v2.ConfigParams) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		if runtime.GOOS == "windows" && next.IncludeMountpoints != "" {
+			for _, mp := range strings.Split(next.IncludeMountpoints, ";") {
+				mp = strings.TrimSpace(mp)
+				if mp == "" {
+					continue
+				}
+				if err := monitoring.ValidateWindowsMountpoint(mp); err != nil {
+					return false, err
+				}
+			}
+		}
 	}
 	if config.MemoryIncludeCache != nil {
 		next.MemoryIncludeCache = *config.MemoryIncludeCache
@@ -132,7 +144,7 @@ func applyRuntimeConfig(config v2.ConfigParams) (bool, error) {
 		next.MonthRotateTimezone != current.MonthRotateTimezone ||
 		next.IncludeNics != current.IncludeNics || next.ExcludeNics != current.ExcludeNics
 	if networkConfigChanged {
-		netstatic.SetResetClock(next.MonthRotate, next.MonthRotateTime, next.MonthRotateTimezone)
+		netstatic.SetNicFilter(monitoring.ShouldIncludeNic)
 		if next.MonthRotate == 0 {
 			if err := netstatic.Stop(); err != nil {
 				return false, fmt.Errorf("stop network statistics: %w", err)
@@ -141,17 +153,17 @@ func applyRuntimeConfig(config v2.ConfigParams) (bool, error) {
 			if err := netstatic.StartOrContinue(); err != nil {
 				return false, fmt.Errorf("start network statistics: %w", err)
 			}
-			nics, err := monitoring.InterfaceListForFilters(next.IncludeNics, next.ExcludeNics)
-			if err != nil {
-				return false, fmt.Errorf("list network interfaces: %w", err)
-			}
-			if err := netstatic.SetNewConfig(netstatic.NetStaticConfig{Nics: nics}); err != nil {
+			if err := netstatic.SetNewConfig(netstatic.NetStaticConfig{Nics: []string{}}); err != nil {
 				return false, fmt.Errorf("configure network statistics: %w", err)
 			}
 		}
+		netstatic.SetResetClock(next.MonthRotate, next.MonthRotateTime, next.MonthRotateTimezone)
 	}
 
 	runtimeconfig.Set(next)
+	if networkConfigChanged && next.MonthRotate != 0 {
+		netstatic.SyncNicFilter()
+	}
 	log.Printf("Applied Lite runtime config: interval=%gs month_rotate=%d time=%s tz=%s", next.Interval, next.MonthRotate, next.MonthRotateTime, next.MonthRotateTimezone)
 	return true, nil
 }

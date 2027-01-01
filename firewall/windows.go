@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
+	"golang.org/x/sys/windows"
 )
 
 const windowsGroup = "Lite Plus"
@@ -16,20 +17,29 @@ type windowsBackend struct{}
 
 func currentBackend() backend { return windowsBackend{} }
 
-func watchReady() bool { return true }
+func watchReady() bool { return windowsElevated() }
 
 func plusWatchLive() bool { return engOwned(currentBackend()) }
 
 func (windowsBackend) name() string { return v2.FirewallBackendWindows }
 
+func windowsElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
 func (windowsBackend) snapshot() v2.FirewallResultParams {
+	priv := windowsElevated()
+	status := v2.FirewallStatusOK
+	if !priv {
+		status = v2.FirewallStatusUnsupported
+	}
 	out, _ := runCmd(cmdTimeout, "netsh", "advfirewall", "firewall", "show", "rule", "name=all", "dir=in")
 	return v2.FirewallResultParams{
 		Kind:       v2.FirewallKindSnapshot,
-		Status:     v2.FirewallStatusOK,
+		Status:     status,
 		Backend:    v2.FirewallBackendWindows,
-		Privileged: true,
-		Supported:  true,
+		Privileged: priv,
+		Supported:  priv,
 		KeepRules:  keepRules(v2.FirewallIntent{}),
 		SshPort:    detectedSSHPort(),
 		HostRules:  parseWindowsRules(out),
@@ -40,12 +50,6 @@ func (windowsBackend) snapshot() v2.FirewallResultParams {
 
 func (windowsBackend) apply(intent v2.FirewallIntent, holes []v2.FirewallHole) error {
 	savedPolicy := rememberWindowsPolicy()
-	if intent.DefaultDeny4 || intent.DefaultDeny6 {
-		current := strings.ReplaceAll(strings.ToLower(windowsFirewallPolicy()), " ", "")
-		if strings.Contains(current, "blockinbound") {
-			_, _ = runCmd(cmdTimeout, "netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "allowinbound,allowoutbound")
-		}
-	}
 	_ = clearWindowsGroup()
 	if err := applyWindowsPing(intent.BlockPing4, intent.BlockPing6); err != nil {
 		return err
@@ -125,7 +129,14 @@ func (windowsBackend) adopt(keys []string) error {
 		if _, ok := wanted[rule.Key]; !ok || !rule.Adoptable || rule.Comment == "" {
 			continue
 		}
-		if _, err := runCmd(cmdTimeout, "netsh", "advfirewall", "firewall", "delete", "rule", "name="+rule.Comment); err != nil {
+		args := []string{"advfirewall", "firewall", "delete", "rule", "name=" + rule.Comment, "dir=in"}
+		if rule.Protocol == v2.FirewallProtoTCP || rule.Protocol == v2.FirewallProtoUDP {
+			args = append(args, "protocol="+rule.Protocol)
+			if !allPorts(rule.Port) {
+				args = append(args, "localport="+rule.Port)
+			}
+		}
+		if _, err := runCmd(cmdTimeout, "netsh", args...); err != nil {
 			return err
 		}
 	}
@@ -285,7 +296,7 @@ func addWindowsRule(rule v2.FirewallRule) error {
 	if allPorts(rule.Port) {
 		args = append(args, "localport=any")
 	} else {
-		args = append(args, "localport="+strings.ReplaceAll(rule.Port, "-", "-"))
+		args = append(args, "localport="+rule.Port)
 	}
 	if rule.Source != "" {
 		args = append(args, "remoteip="+rule.Source)

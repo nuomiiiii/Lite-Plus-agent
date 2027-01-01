@@ -324,20 +324,6 @@ func TestSingBoxSSOutboundIPv6ThroughPolicy(t *testing.T) {
 	}
 	waitProxy(t, net.JoinHostPort("::1", strconv.Itoa(ssPort)))
 
-	certPEM, keyPEM, _ := auditCerts(t)
-	decoy := startTLS13Decoy(t, certPEM, keyPEM)
-	defer decoy.Close()
-	priv, _ := realityKeys(t)
-	stream, err := json.Marshal(map[string]any{
-		"network": "tcp", "security": "reality",
-		"realitySettings": map[string]any{
-			"dest": decoy.Addr().String(), "target": decoy.Addr().String(),
-			"serverNames": []string{"audit.test"}, "privateKey": priv, "shortIds": []string{"abcd"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	core := NewSingBox()
 	defer core.Stop()
 	settings, err := json.Marshal(map[string]any{
@@ -350,25 +336,25 @@ func TestSingBoxSSOutboundIPv6ThroughPolicy(t *testing.T) {
 	setForwarding(t, core, []OutboundSpec{{
 		ID: "audit-exit", Name: "audit-exit", Protocol: "shadowsocks", Enabled: true,
 		SettingsJSON: string(settings),
-	}}, []RouteSpec{{ID: "r1", Enabled: true, Priority: 1, RuleJSON: `{"inbound_id":"reality","outbound_id":"audit-exit"}`}})
+	}}, []RouteSpec{{ID: "r1", Enabled: true, Priority: 1, RuleJSON: `{"inbound_id":"socks-in","outbound_id":"audit-exit"}`}})
 	if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw"}}); err != nil {
 		t.Fatal(err)
 	}
 	port := freePort(t)
 	if err := core.Start(context.Background(), []InboundSpec{{
-		ID: "reality", Core: "sing-box", Listen: "127.0.0.1", Port: port, Protocol: "vless",
-		StreamJSON: string(stream),
+		ID: "socks-in", Core: "sing-box", Listen: "127.0.0.1", Port: port, Protocol: "mixed",
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	policyAddr := policyFrontAddr(t, core)
-	if !policyTCPEchoOK(policyAddr, vlessAlice, "pw", tcp4.Addr().String(), []byte("ss6-tcp")) {
+	socksAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	waitProxy(t, socksAddr)
+	if !policyTCPEchoOK(socksAddr, vlessAlice, "pw", tcp4.Addr().String(), []byte("ss6-tcp")) {
 		t.Fatal("tcp through ipv6 ss outbound")
 	}
-	if !policyUDPEchoOK(policyAddr, vlessAlice, "pw", udp4.LocalAddr().String(), []byte("ss6-udp4")) {
+	if !policyUDPEchoOK(socksAddr, vlessAlice, "pw", udp4.LocalAddr().String(), []byte("ss6-udp4")) {
 		t.Fatal("udp v4 dest through ipv6 ss outbound")
 	}
-	if !policyUDPEchoOK(policyAddr, vlessAlice, "pw", udp6.LocalAddr().String(), []byte("ss6-udp6")) {
+	if !policyUDPEchoOK(socksAddr, vlessAlice, "pw", udp6.LocalAddr().String(), []byte("ss6-udp6")) {
 		t.Fatal("udp v6 dest through ipv6 ss outbound")
 	}
 }

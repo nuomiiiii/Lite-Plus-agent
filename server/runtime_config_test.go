@@ -1,8 +1,11 @@
 package server
 
 import (
+	"path/filepath"
+	"runtime"
 	"testing"
 
+	"github.com/nuomiiiii/lite-agent/monitoring/netstatic"
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 	"github.com/nuomiiiii/lite-agent/runtimeconfig"
 )
@@ -48,6 +51,9 @@ func TestApplyRuntimeConfigUpdatesSafeFieldsOnly(t *testing.T) {
 	include := "eth0"
 	exclude := "lo"
 	mountpoints := "/;/data"
+	if runtime.GOOS == "windows" {
+		mountpoints = `C:\;C:\data`
+	}
 	memoryIncludeCache := true
 	enableGPU := true
 	changed, err := applyRuntimeConfig(v2.ConfigParams{
@@ -200,6 +206,40 @@ func TestClearingSentConfigResultPreservesNewerResult(t *testing.T) {
 	clearPendingConfigResult(&newer)
 	if got := snapshotPendingConfigResult(); got != nil {
 		t.Fatalf("acknowledged config result was retained: %+v", got)
+	}
+}
+
+func TestApplyRuntimeConfigDoesNotFreezeStaticNicWhitelist(t *testing.T) {
+	previous := runtimeconfig.Snapshot()
+	oldPath := netstatic.SaveFilePath
+	netstatic.SetSaveFilePath(filepath.Join(t.TempDir(), "net_static.json"))
+	t.Cleanup(func() {
+		_ = netstatic.Stop()
+		netstatic.SetNicFilter(nil)
+		netstatic.SetSaveFilePath(oldPath)
+		runtimeconfig.Initialize(previous)
+	})
+	runtimeconfig.Initialize(runtimeconfig.State{MonthRotate: 0, Interval: 3})
+
+	day := 1
+	include := "vmbr0"
+	changed, err := applyRuntimeConfig(v2.ConfigParams{
+		MonthRotate: &day,
+		IncludeNics: &include,
+	})
+	if err != nil {
+		t.Fatalf("applyRuntimeConfig() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("applyRuntimeConfig() did not report change")
+	}
+
+	snap, err := netstatic.GetNetStatic()
+	if err != nil {
+		t.Fatalf("GetNetStatic() error = %v", err)
+	}
+	if len(snap.Config.Nics) != 0 {
+		t.Fatalf("persisted static config.Nics = %v, want empty (dynamic filter should govern)", snap.Config.Nics)
 	}
 }
 

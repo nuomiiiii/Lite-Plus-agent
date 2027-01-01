@@ -35,7 +35,10 @@ type Config struct {
 	DisableCompression   bool    `json:"disable_compression" env:"AGENT_DISABLE_COMPRESSION"`         // 禁用v2传输压缩
 	PreferIPVersion      string  `json:"prefer_ip_version" env:"AGENT_PREFER_IP_VERSION"`             // 面板连接优先使用的 IP 版本：4 或 6
 	NodemgtUDPProbe      string  `json:"nodemgt_udp_probe" env:"AGENT_NODEMGT_UDP_PROBE"`             // 节点管理 UDP 健康探测目标，host:port
-
+	CgroupCPU            bool    `json:"cgroup_cpu" env:"AGENT_CGROUP_CPU"`                           // 从 Linux cgroup v1/v2 统计容器 CPU 使用率与配额核心数
+	CgroupMemory         bool    `json:"cgroup_memory" env:"AGENT_CGROUP_MEMORY"`                     // 从 Linux cgroup v1/v2 统计容器内存限额与用量
+	ZFSPools             string  `json:"zfs_pools" env:"AGENT_ZFS_POOLS"`                             // 统计指定 ZFS 存储池容量（逗号分隔）
+	DiskTotal            string  `json:"disk_total" env:"AGENT_DISK_TOTAL"`                           // 手动指定磁盘总容量（如 20G / 500GiB / 字节数）
 }
 
 var GlobalConfig = &Config{}

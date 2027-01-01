@@ -1122,6 +1122,64 @@ func TestWatchdogPrunesExpiredProtectionStateToDiskOnce(t *testing.T) {
 	}
 }
 
+func TestApplyProtectionGroupSnapshotRejectsInjectedIP(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AGENT_DATA_DIR", dir)
+	future := time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339)
+	res := ApplyProtectionGroupSnapshot(v2.ProtectionGroupSnapshot{
+		Group:    "g1",
+		Revision: 1,
+		Bans: []v2.ProtectionBanReason{
+			{EventID: "evil", IP: "1.2.3.4 }\nflush ruleset\n#", GroupID: "g1", ExpiresAt: future},
+			{EventID: "bad", IP: "not-an-ip", GroupID: "g1", ExpiresAt: future},
+			{EventID: "good", IP: " 2001:0DB8::0001 ", GroupID: "g1", ExpiresAt: future},
+		},
+	})
+	if res.Status != v2.ProtectionStatusOK {
+		t.Fatalf("unexpected snapshot status: %+v", res)
+	}
+	st := loadProtection()
+	if len(st.Reasons) != 1 || st.Reasons[0].IP != "2001:db8::1" {
+		t.Fatalf("expected only normalized valid IP, got %+v", st.Reasons)
+	}
+	// activeIPs must also skip malformed persisted entries (defense-in-depth).
+	st.Reasons = append(st.Reasons, v2.ProtectionBanReason{
+		EventID: "corrupt", IP: "1.2.3.4 }\nflush ruleset", GroupID: "g1", ExpiresAt: future,
+	})
+	active := activeIPs(st, time.Now().UTC())
+	if len(active) != 1 || active["2001:db8::1"] <= 0 {
+		t.Fatalf("activeIPs leaked malformed IP: %+v", active)
+	}
+
+	// Non-canonical revoked IP in snapshot and ProtectionBan must still suppress bans.
+	revRes := ApplyProtectionGroupSnapshot(v2.ProtectionGroupSnapshot{
+		Group:    "g1",
+		Revision: 2,
+		Bans: []v2.ProtectionBanReason{
+			{EventID: "b1", IP: "2001:db8::1", GroupID: "g1", ExpiresAt: future, CreatedAt: time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)},
+		},
+		Revoked: map[string]v2.ProtectionRevoke{
+			"2001:0DB8::0001": {Revision: 2, ResetAt: time.Now().UTC().Format(time.RFC3339)},
+		},
+	})
+	if revRes.Status != v2.ProtectionStatusOK {
+		t.Fatalf("snapshot revoke failed: %+v", revRes)
+	}
+	if len(loadProtection().Reasons) != 0 {
+		t.Fatalf("non-canonical snap.Revoked failed to suppress ban: %+v", loadProtection().Reasons)
+	}
+	banRes := ProtectionBan(v2.ProtectionBanReason{
+		EventID:   "b-old",
+		IP:        "2001:0DB8::0001",
+		GroupID:   "g1",
+		ExpiresAt: future,
+		CreatedAt: time.Now().UTC().Add(-time.Minute).Format(time.RFC3339),
+	}, 2)
+	if banRes.Status != v2.ProtectionStatusOK || len(loadProtection().Reasons) != 0 {
+		t.Fatalf("non-canonical ProtectionBan bypassed revoke: %+v reasons=%+v", banRes, loadProtection().Reasons)
+	}
+}
+
 func extractProtectionFunc(src, signature string) string {
 	start := strings.Index(src, signature)
 	if start < 0 {

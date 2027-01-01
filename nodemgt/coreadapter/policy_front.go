@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -28,36 +30,92 @@ import (
 	"github.com/nuomiiiii/lite-agent/nodemgt/sessions"
 )
 
+const frontMaxConns = 4096
+
 type spliceFront struct {
-	ln    net.Listener
-	mu    sync.Mutex
-	conns []net.Conn
-	wg    sync.WaitGroup
+	ln            net.Listener
+	mu            sync.Mutex
+	closed        bool
+	srv           *http.Server
+	internalPorts []int
+	sem           chan struct{}
+	conns         map[net.Conn]struct{}
+	wg            sync.WaitGroup
+}
+
+func (s *spliceFront) isClosed() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *spliceFront) setHTTPServer(srv *http.Server) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		if srv != nil {
+			_ = srv.Close()
+		}
+		return
+	}
+	s.srv = srv
+	s.mu.Unlock()
 }
 
 func (s *spliceFront) close() {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	srv := s.srv
+	s.srv = nil
+	conns := s.conns
+	s.conns = nil
+	ports := s.internalPorts
+	s.internalPorts = nil
+	s.mu.Unlock()
+	for _, port := range ports {
+		unregisterInternalLoopbackPort(port)
+	}
+	if srv != nil {
+		_ = srv.Close()
+	}
 	if s.ln != nil {
 		_ = s.ln.Close()
 	}
-	s.mu.Lock()
-	for _, c := range s.conns {
+	for c := range conns {
 		_ = c.Close()
 	}
-	s.conns = nil
-	s.mu.Unlock()
 	s.wg.Wait()
 }
 
-func (s *spliceFront) track(c net.Conn) {
+func (s *spliceFront) track(c net.Conn) bool {
 	if s == nil || c == nil {
-		return
+		return false
 	}
 	s.mu.Lock()
-	s.conns = append(s.conns, c)
+	if s.closed {
+		s.mu.Unlock()
+		_ = c.Close()
+		return false
+	}
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]struct{})
+	}
+	s.conns[c] = struct{}{}
 	s.mu.Unlock()
+	return true
 }
 
 func (s *spliceFront) drop(c net.Conn) {
@@ -65,17 +123,8 @@ func (s *spliceFront) drop(c net.Conn) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, x := range s.conns {
-		if x != c {
-			continue
-		}
-		last := len(s.conns) - 1
-		s.conns[i] = s.conns[last]
-		s.conns[last] = nil
-		s.conns = s.conns[:last]
-		return
-	}
+	delete(s.conns, c)
+	s.mu.Unlock()
 }
 
 func (s *spliceFront) tracked() int {
@@ -87,20 +136,72 @@ func (s *spliceFront) tracked() int {
 	return len(s.conns)
 }
 
-func (s *spliceFront) spawn(fn func()) {
+func (s *spliceFront) spawnTracked(c net.Conn, fn func()) {
+	if s == nil {
+		if c != nil {
+			_ = c.Close()
+		}
+		return
+	}
+	if s.sem != nil {
+		select {
+		case s.sem <- struct{}{}:
+		default:
+			if c != nil {
+				_ = c.Close()
+			}
+			return
+		}
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		if s.sem != nil {
+			<-s.sem
+		}
+		if c != nil {
+			_ = c.Close()
+		}
+		return
+	}
+	if c != nil {
+		if s.conns == nil {
+			s.conns = make(map[net.Conn]struct{})
+		}
+		s.conns[c] = struct{}{}
+	}
 	s.wg.Add(1)
+	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
+		if s.sem != nil {
+			defer func() { <-s.sem }()
+		}
+		if c != nil {
+			defer s.drop(c)
+		}
 		fn()
 	}()
 }
 
-func (s *spliceFront) spawnTracked(c net.Conn, fn func()) {
-	s.track(c)
-	s.spawn(func() {
-		defer s.drop(c)
-		fn()
-	})
+func acceptFrontConn(front *spliceFront, ln net.Listener) (net.Conn, bool) {
+	backoff := 5 * time.Millisecond
+	for {
+		c, err := ln.Accept()
+		if err == nil {
+			return c, true
+		}
+		if errors.Is(err, net.ErrClosed) || front.isClosed() {
+			return nil, false
+		}
+		time.Sleep(backoff)
+		if backoff < 100*time.Millisecond {
+			backoff *= 2
+			if backoff > 100*time.Millisecond {
+				backoff = 100 * time.Millisecond
+			}
+		}
+	}
 }
 
 type egressHop struct {
@@ -119,8 +220,31 @@ type egressHop struct {
 var (
 	hopTLSMu            sync.Mutex
 	hopTLSRootCAs       *x509.CertPool
+	hopTLSRootPEM       string
 	spliceHalfCloseWait = 5 * time.Second
+	nextFrontSessionID  atomic.Uint64
+	copyBufPool         = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32*1024)
+			return &b
+		},
+	}
 )
+
+func newFrontSessionID(userID string) string {
+	return fmt.Sprintf("%s-%d", userID, nextFrontSessionID.Add(1))
+}
+
+func secretEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+func currentHopTLSRootPEM() string {
+	hopTLSMu.Lock()
+	pem := hopTLSRootPEM
+	hopTLSMu.Unlock()
+	return pem
+}
 
 type frontSpec struct {
 	InboundID        string
@@ -130,17 +254,15 @@ type frontSpec struct {
 	Identity         bool
 	Exit             bool
 	ProxyProtocol    bool
-	AllowTransparent bool
-	LoopUser           string
-	LoopPass           string
-	LoopUUID           string
-	PreserveIdentity   bool
-	BuiltLogins        map[string]string
-	BuiltUUIDs         map[string]struct{}
+	LoopUser         string
+	LoopPass         string
+	LoopUUID         string
+	PreserveIdentity bool
 	Egress           []egressHop
 	TLS              *tls.Config
 	Network          string
 	WSPath           string
+	DualStack        bool
 }
 
 func randomHex16() (string, error) {
@@ -161,13 +283,11 @@ func randomLoopbackUUID() (string, error) {
 	return formatUUID(b[:]), nil
 }
 
-func withFrontLoopbackAuth(fronts []frontSpec, loopUser, loopPass, loopUUID string, builtLogins map[string]string, builtUUIDs map[string]struct{}) []frontSpec {
+func withFrontLoopbackAuth(fronts []frontSpec, loopUser, loopPass, loopUUID string) []frontSpec {
 	for i := range fronts {
 		fronts[i].LoopUser = loopUser
 		fronts[i].LoopPass = loopPass
 		fronts[i].LoopUUID = loopUUID
-		fronts[i].BuiltLogins = builtLogins
-		fronts[i].BuiltUUIDs = builtUUIDs
 	}
 	return fronts
 }
@@ -179,46 +299,9 @@ func withFrontPreserveIdentity(fronts []frontSpec, preserve bool) []frontSpec {
 	return fronts
 }
 
-func builtLoginMapFromAccounts(accounts []map[string]string, userKey, passKey string) map[string]string {
-	if len(accounts) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(accounts))
-	for _, acc := range accounts {
-		u := strings.TrimSpace(acc[userKey])
-		if u != "" {
-			out[u] = acc[passKey]
-		}
-	}
-	return out
-}
-
-func builtUUIDSetFromClients(clients []map[string]string, idKey string) map[string]struct{} {
-	if len(clients) == 0 {
-		return nil
-	}
-	out := make(map[string]struct{}, len(clients))
-	for _, cl := range clients {
-		id := strings.ToLower(strings.TrimSpace(cl[idKey]))
-		if id != "" {
-			out[id] = struct{}{}
-		}
-	}
-	return out
-}
-
 func loopUsersFromCoreIn(coreIn []map[string]any) []string {
 	var out []string
 	for _, ci := range coreIn {
-		if settings, ok := ci["settings"].(map[string]any); ok {
-			if accs, ok := settings["accounts"].([]map[string]string); ok {
-				for _, acc := range accs {
-					if u := strings.TrimSpace(acc["user"]); u != "" {
-						out = append(out, u)
-					}
-				}
-			}
-		}
 		if users, ok := ci["users"].([]map[string]string); ok {
 			for _, u := range users {
 				if name := strings.TrimSpace(u["username"]); name != "" {
@@ -230,6 +313,45 @@ func loopUsersFromCoreIn(coreIn []map[string]any) []string {
 	return out
 }
 
+type policyUserState struct {
+	spec       UserSpec
+	blocked    atomic.Bool
+	hasExpiry  bool
+	expAt      time.Time
+	used       *atomic.Int64
+	inboundSet map[string]struct{} // nil means granted on all inbounds
+}
+
+func (e *policyUserState) isBlocked() bool {
+	if e == nil {
+		return true
+	}
+	if e.blocked.Load() {
+		return true
+	}
+	if e.hasExpiry && !time.Now().Before(e.expAt) {
+		e.blocked.Store(true)
+		return true
+	}
+	return false
+}
+
+func earliestExpiry(u UserSpec) (time.Time, bool) {
+	var minAt time.Time
+	has := false
+	if u.ExpiresAt != nil {
+		minAt = *u.ExpiresAt
+		has = true
+	}
+	if u.CredExpiresAt != nil {
+		if !has || u.CredExpiresAt.Before(minAt) {
+			minAt = *u.CredExpiresAt
+			has = true
+		}
+	}
+	return minAt, has
+}
+
 type policyEngine struct {
 	mu         sync.Mutex
 	exec       *sharedExec
@@ -237,18 +359,20 @@ type policyEngine struct {
 	denied     map[string]struct{}
 	byLogin    map[string]UserSpec
 	byUUID     map[string]UserSpec
+	idx        atomic.Pointer[map[string]*policyUserState]
+	usedCtr    map[string]*atomic.Int64
 	quota      *quota.Ledger
 	limit      *limiter.Set
 	sess       *sessions.Set
-	used       map[string]int64
 	acked      map[string]int64
 	captured   map[string]int64
-	loopUsers  map[string]struct{}
+	loopUsers  atomic.Pointer[map[string]struct{}]
 	ips        *ipGuard
 	seen       map[string]map[string]time.Time
 	clearedAt  map[string]time.Time
-	skipCoreIP map[string]struct{}
-	meterCore  map[string]struct{}
+	skipCoreIP atomic.Pointer[map[string]struct{}]
+	meterCore  atomic.Pointer[map[string]struct{}]
+	tagToIn    atomic.Pointer[map[string]string]
 	coreConns  map[string]map[io.Closer]struct{}
 	dialStack  string
 }
@@ -293,19 +417,24 @@ func (s *sharedExec) clearRole(role string, p *policyEngine) {
 	s.mu.Unlock()
 }
 
-func (s *sharedExec) peerUnackedLocked(self *policyEngine, userID string) int64 {
-	if s == nil || userID == "" {
-		return 0
+func (s *sharedExec) peerUnackedMapLocked(self *policyEngine) map[string]int64 {
+	if s == nil {
+		return nil
 	}
-	var total int64
+	var total map[string]int64
 	for _, peer := range s.byRole {
 		if peer == nil || peer == self {
 			continue
 		}
-		peer.mu.Lock()
-		u := peer.unackedBytesLocked(userID)
-		peer.mu.Unlock()
-		total += u
+		for id, n := range peer.unackedMap() {
+			if n <= 0 {
+				continue
+			}
+			if total == nil {
+				total = map[string]int64{}
+			}
+			total[id] += n
+		}
 	}
 	return total
 }
@@ -316,41 +445,90 @@ func newPolicyEngine() *policyEngine {
 
 func newPolicyEngineWithRole(role string) *policyEngine {
 	p := &policyEngine{
-		exec:       nodeExec,
-		denied:     map[string]struct{}{},
-		byLogin:    map[string]UserSpec{},
-		byUUID:     map[string]UserSpec{},
-		quota:      nodeExec.quota,
-		limit:      nodeExec.limit,
-		sess:       nodeExec.sess,
-		used:       map[string]int64{},
-		acked:      map[string]int64{},
-		loopUsers:  map[string]struct{}{},
-		ips:        nodeExec.ips,
-		seen:       map[string]map[string]time.Time{},
-		clearedAt:  map[string]time.Time{},
-		skipCoreIP: map[string]struct{}{},
-		meterCore:  map[string]struct{}{},
+		exec:      nodeExec,
+		denied:    map[string]struct{}{},
+		byLogin:   map[string]UserSpec{},
+		byUUID:    map[string]UserSpec{},
+		usedCtr:   map[string]*atomic.Int64{},
+		quota:     nodeExec.quota,
+		limit:     nodeExec.limit,
+		sess:      nodeExec.sess,
+		acked:     map[string]int64{},
+		ips:       nodeExec.ips,
+		seen:      map[string]map[string]time.Time{},
+		clearedAt: map[string]time.Time{},
 	}
+	emptyIdx := map[string]*policyUserState{}
+	p.idx.Store(&emptyIdx)
+	emptySet := map[string]struct{}{}
+	p.loopUsers.Store(&emptySet)
+	p.skipCoreIP.Store(&emptySet)
+	p.meterCore.Store(&emptySet)
+	emptyTags := map[string]string{}
+	p.tagToIn.Store(&emptyTags)
 	if role != "" {
 		nodeExec.setRole(role, p)
 	}
 	return p
 }
 
+func (p *policyEngine) setInboundTags(tagMap map[string]string) {
+	if p == nil {
+		return
+	}
+	next := make(map[string]string, len(tagMap))
+	for k, v := range tagMap {
+		if k != "" && v != "" {
+			next[k] = v
+		}
+	}
+	p.tagToIn.Store(&next)
+}
+
+func (p *policyEngine) inboundIDForTag(tag string) string {
+	if p == nil || tag == "" {
+		return ""
+	}
+	if m := p.tagToIn.Load(); m != nil {
+		if id, ok := (*m)[tag]; ok {
+			return id
+		}
+	}
+	return tag
+}
+
+func (p *policyEngine) userBlockedForInbound(userID, inboundTag string) bool {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return false
+	}
+	st := p.lookupState(userID)
+	if st == nil || st.isBlocked() {
+		return true
+	}
+	if st.inboundSet == nil || strings.TrimSpace(inboundTag) == "" {
+		return false
+	}
+	inID := p.inboundIDForTag(inboundTag)
+	if inID == "" {
+		return false
+	}
+	_, allowed := st.inboundSet[inID]
+	return !allowed
+}
+
 func (p *policyEngine) setLoopUsers(users []string) {
 	if p == nil {
 		return
 	}
-	p.mu.Lock()
-	p.loopUsers = make(map[string]struct{}, len(users))
+	next := make(map[string]struct{}, len(users))
 	for _, u := range users {
 		u = strings.TrimSpace(u)
 		if u != "" {
-			p.loopUsers[u] = struct{}{}
+			next[u] = struct{}{}
 		}
 	}
-	p.mu.Unlock()
+	p.loopUsers.Store(&next)
 }
 
 func (p *policyEngine) isLoopUser(name string) bool {
@@ -361,10 +539,35 @@ func (p *policyEngine) isLoopUser(name string) bool {
 	if name == "" {
 		return false
 	}
-	p.mu.Lock()
-	_, ok := p.loopUsers[name]
-	p.mu.Unlock()
+	m := p.loopUsers.Load()
+	if m == nil {
+		return false
+	}
+	_, ok := (*m)[name]
 	return ok
+}
+
+func (p *policyEngine) counterLocked(userID string) *atomic.Int64 {
+	if p.usedCtr == nil {
+		p.usedCtr = map[string]*atomic.Int64{}
+	}
+	ctr := p.usedCtr[userID]
+	if ctr == nil {
+		ctr = &atomic.Int64{}
+		p.usedCtr[userID] = ctr
+	}
+	return ctr
+}
+
+func (p *policyEngine) lookupState(userID string) *policyUserState {
+	if p == nil || userID == "" {
+		return nil
+	}
+	m := p.idx.Load()
+	if m == nil {
+		return nil
+	}
+	return (*m)[userID]
 }
 
 func (p *policyEngine) setDialStack(stack string) {
@@ -392,7 +595,11 @@ func (p *policyEngine) unackedBytesLocked(userID string) int64 {
 	if p == nil || userID == "" {
 		return 0
 	}
-	unacked := p.used[userID] - p.acked[userID]
+	ctr := p.usedCtr[userID]
+	if ctr == nil {
+		return 0
+	}
+	unacked := ctr.Load() - p.acked[userID]
 	if unacked < 0 {
 		return 0
 	}
@@ -406,12 +613,35 @@ func (p *policyEngine) unackedMap() map[string]int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	out := map[string]int64{}
-	for id := range p.used {
+	for id := range p.usedCtr {
 		if d := p.unackedBytesLocked(id); d > 0 {
 			out[id] = d
 		}
 	}
 	return out
+}
+
+func (p *policyEngine) resyncPeers() {
+	if p == nil || p.exec == nil {
+		return
+	}
+	p.exec.mu.Lock()
+	var peers []*policyEngine
+	for _, peer := range p.exec.byRole {
+		if peer != nil && peer != p {
+			peers = append(peers, peer)
+		}
+	}
+	p.exec.mu.Unlock()
+	for _, peer := range peers {
+		peer.mu.Lock()
+		users := append([]UserSpec(nil), peer.users...)
+		denied := cloneDeniedSet(peer.denied)
+		peer.mu.Unlock()
+		if len(users) > 0 {
+			peer.sync(users, denied)
+		}
+	}
 }
 
 func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
@@ -422,16 +652,13 @@ func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
 		p.exec.mu.Lock()
 		defer p.exec.mu.Unlock()
 	}
-	peerUnacked := make(map[string]int64, len(users))
+	var peerUnacked map[string]int64
 	if p.exec != nil {
-		for _, u := range users {
-			if n := p.exec.peerUnackedLocked(p, u.ID); n > 0 {
-				peerUnacked[u.ID] = n
-			}
-		}
+		peerUnacked = p.exec.peerUnackedMapLocked(p)
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	prevIdx := p.idx.Load()
+	prevUsers := p.users
 	p.users = append([]UserSpec(nil), users...)
 	p.denied = map[string]struct{}{}
 	for id := range denied {
@@ -439,14 +666,110 @@ func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
 	}
 	p.byLogin = map[string]UserSpec{}
 	p.byUUID = map[string]UserSpec{}
+	nextIdx := make(map[string]*policyUserState, len(users))
+	activeIDs := make(map[string]struct{}, len(users))
 	for _, u := range users {
+		activeIDs[u.ID] = struct{}{}
 		indexLoginNames(u, p.byLogin)
 		if id := vlessUUID(u); id != "" {
 			p.byUUID[strings.ToLower(id)] = u
 		}
-		effectiveUsed := u.UsedBytes + p.unackedBytesLocked(u.ID) + peerUnacked[u.ID]
-		p.quota.Configure(u.ID, u.QuotaBytes, effectiveUsed)
+		mult := u.EffectiveTrafficMultiplier()
+		effectiveUsed := u.UsedBytes + quota.ScaleBytes(p.unackedBytesLocked(u.ID)+peerUnacked[u.ID], mult)
+		p.quota.ConfigureWithMultiplier(u.ID, u.QuotaBytes, effectiveUsed, mult)
 		p.limit.Configure(u.ID, u.RateLimitBps)
+		ctr := p.counterLocked(u.ID)
+		expAt, hasExp := earliestExpiry(u)
+		var inSet map[string]struct{}
+		if u.InboundIDs != nil {
+			inSet = make(map[string]struct{}, len(u.InboundIDs))
+			for _, id := range u.InboundIDs {
+				inSet[id] = struct{}{}
+			}
+		}
+		st := &policyUserState{
+			spec:       u,
+			hasExpiry:  hasExp,
+			expAt:      expAt,
+			used:       ctr,
+			inboundSet: inSet,
+		}
+		quotaFull := u.QuotaBytes > 0 && effectiveUsed >= u.QuotaBytes
+		if quotaFull {
+			p.denied[u.ID] = struct{}{}
+		}
+		_, isDenied := p.denied[u.ID]
+		if isDenied || !userLive(u) {
+			st.blocked.Store(true)
+		}
+		nextIdx[u.ID] = st
+	}
+	p.idx.Store(&nextIdx)
+	if prevIdx != nil {
+		for id, oldSt := range *prevIdx {
+			if _, ok := activeIDs[id]; !ok && oldSt != nil {
+				oldSt.blocked.Store(true)
+			}
+		}
+	}
+	// Prune stale per-engine state for deleted users with zero pending usage.
+	for id := range p.clearedAt {
+		if _, ok := activeIDs[id]; !ok {
+			delete(p.clearedAt, id)
+		}
+	}
+	for id := range p.seen {
+		if _, ok := activeIDs[id]; !ok {
+			delete(p.seen, id)
+		}
+	}
+	var removedIDs []string
+	for _, prev := range prevUsers {
+		if _, ok := activeIDs[prev.ID]; !ok {
+			removedIDs = append(removedIDs, prev.ID)
+		}
+	}
+	for id := range p.usedCtr {
+		if _, ok := activeIDs[id]; ok {
+			continue
+		}
+		if p.captured != nil {
+			if _, inCap := p.captured[id]; inCap {
+				continue
+			}
+		}
+		if p.unackedBytesLocked(id) == 0 {
+			delete(p.usedCtr, id)
+			delete(p.acked, id)
+		}
+	}
+	p.mu.Unlock()
+	if len(removedIDs) > 0 && p.exec != nil {
+		registered := false
+		for _, peer := range p.exec.byRole {
+			if peer == p {
+				registered = true
+				break
+			}
+		}
+		if registered {
+			keep := make(map[string]struct{}, len(activeIDs))
+			for id := range activeIDs {
+				keep[id] = struct{}{}
+			}
+			for _, peer := range p.exec.byRole {
+				if peer == nil || peer == p {
+					continue
+				}
+				if pm := peer.idx.Load(); pm != nil {
+					for id := range *pm {
+						keep[id] = struct{}{}
+					}
+				}
+			}
+			p.quota.Prune(keep)
+			p.limit.Prune(keep)
+		}
 	}
 }
 
@@ -459,12 +782,15 @@ func (p *policyEngine) evictSessions(userID string) {
 	p.dropCoreConns(userID)
 }
 
-func (p *policyEngine) deny(userID string) {
+func (p *policyEngine) denyLocal(userID string) {
 	p.mu.Lock()
 	if p.denied == nil {
 		p.denied = map[string]struct{}{}
 	}
 	p.denied[userID] = struct{}{}
+	if st := p.lookupState(userID); st != nil {
+		st.blocked.Store(true)
+	}
 	for i := range p.users {
 		if p.users[i].ID == userID {
 			p.users[i].Disabled = true
@@ -475,22 +801,34 @@ func (p *policyEngine) deny(userID string) {
 	p.evictSessions(userID)
 }
 
+func (p *policyEngine) deny(userID string) {
+	p.denyLocal(userID)
+	if p.exec == nil {
+		return
+	}
+	p.exec.mu.Lock()
+	var peers []*policyEngine
+	for _, peer := range p.exec.byRole {
+		if peer != nil && peer != p {
+			peers = append(peers, peer)
+		}
+	}
+	p.exec.mu.Unlock()
+	for _, peer := range peers {
+		peer.denyLocal(userID)
+	}
+}
+
 func (p *policyEngine) userBlocked(userID string) bool {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
 		return false
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if _, ok := p.denied[userID]; ok {
+	st := p.lookupState(userID)
+	if st == nil {
 		return true
 	}
-	for _, u := range p.users {
-		if u.ID == userID {
-			return !userLive(u)
-		}
-	}
-	return true
+	return st.isBlocked()
 }
 
 func (p *policyEngine) trackCoreConn(userID string, conn io.Closer) func() {
@@ -533,6 +871,16 @@ func (p *policyEngine) lookup(user, pass string) (UserSpec, bool) {
 	return p.lookupForInbound("", user, pass)
 }
 
+func userPasswordMatches(spec UserSpec, pass string) bool {
+	if spec.Password != "" && secretEqual(spec.Password, pass) {
+		return true
+	}
+	if spec.UUID != "" && secretEqual(spec.UUID, pass) {
+		return true
+	}
+	return false
+}
+
 func (p *policyEngine) lookupForInbound(inboundID, user, pass string) (UserSpec, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -547,7 +895,7 @@ func (p *policyEngine) lookupForInbound(inboundID, user, pass string) (UserSpec,
 		if !userLive(spec) {
 			return UserSpec{}, false
 		}
-		if spec.Password != "" && spec.Password != pass && spec.UUID != pass {
+		if !userPasswordMatches(spec, pass) {
 			return UserSpec{}, false
 		}
 		return spec, true
@@ -572,7 +920,7 @@ func (p *policyEngine) lookupForInbound(inboundID, user, pass string) (UserSpec,
 		if !userLive(spec) {
 			continue
 		}
-		if spec.Password != "" && spec.Password != pass && spec.UUID != pass {
+		if !userPasswordMatches(spec, pass) {
 			continue
 		}
 		return spec, true
@@ -606,8 +954,6 @@ func (p *policyEngine) noteIP(userID, ip string) {
 	}
 	p.seen[userID][ip] = time.Now().UTC()
 }
-
-const presenceFresh = 45 * time.Second
 
 func (p *policyEngine) presence() []Presence {
 	live := p.sess.LiveIPs()
@@ -673,31 +1019,48 @@ func (p *policyEngine) presence() []Presence {
 }
 
 func (p *policyEngine) takeBytes(userID string, n int, stop <-chan struct{}) (int, bool) {
+	got, _, ok := p.takeBytesEx(userID, n, stop)
+	return got, ok
+}
+
+func (p *policyEngine) takeBytesEx(userID string, n int, stop <-chan struct{}) (int, bool, bool) {
 	if n <= 0 {
-		return 0, true
+		return 0, false, true
 	}
-	if p.userBlocked(userID) {
-		return 0, false
+	st := p.lookupState(userID)
+	if st == nil || st.isBlocked() {
+		return 0, false, false
+	}
+	if !p.limit.Has(userID) {
+		allowed, exhausted, ok := p.quota.Consume(userID, int64(n))
+		if !ok || allowed <= 0 {
+			return 0, exhausted, false
+		}
+		st.used.Add(allowed)
+		return int(allowed), exhausted, true
 	}
 	room := p.quota.Room(userID)
 	if room == 0 {
-		return 0, false
+		return 0, true, false
 	}
 	want := n
 	if room > 0 && int64(want) > room {
 		want = int(room)
 	}
 	got := p.limit.Wait(userID, want, stop)
-	if got <= 0 || p.userBlocked(userID) {
-		return 0, false
+	if got <= 0 {
+		return 0, false, false
 	}
-	if _, _, ok := p.quota.Add(userID, int64(got)); !ok {
-		return 0, false
+	cur := p.lookupState(userID)
+	if cur == nil || cur.isBlocked() {
+		return 0, false, false
 	}
-	p.mu.Lock()
-	p.used[userID] += int64(got)
-	p.mu.Unlock()
-	return got, true
+	allowed, exhausted, ok := p.quota.Consume(userID, int64(got))
+	if !ok || allowed <= 0 {
+		return 0, exhausted, false
+	}
+	cur.used.Add(allowed)
+	return int(allowed), exhausted, true
 }
 
 func (p *policyEngine) snapshots() []Snapshot {
@@ -713,9 +1076,10 @@ func (p *policyEngine) snapshots() []Snapshot {
 		}
 		return out
 	}
-	out := make([]Snapshot, 0, len(p.used))
+	out := make([]Snapshot, 0, len(p.usedCtr))
 	captured := map[string]int64{}
-	for id, n := range p.used {
+	for id, ctr := range p.usedCtr {
+		n := ctr.Load()
 		delta := n - p.acked[id]
 		if delta > 0 {
 			out = append(out, Snapshot{UserID: id, Bytes: delta})
@@ -750,24 +1114,21 @@ func (p *policyEngine) ackUser(userID string, maxBytes int64) int64 {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.captured == nil {
+		return 0
+	}
 	if p.acked == nil {
 		p.acked = map[string]int64{}
 	}
-	target := p.used[userID]
-	if p.captured != nil {
-		capN, ok := p.captured[userID]
-		if !ok {
-			return 0
-		}
-		target = capN
+	target, ok := p.captured[userID]
+	if !ok {
+		return 0
 	}
 	avail := target - p.acked[userID]
 	if avail <= 0 {
-		if p.captured != nil {
-			delete(p.captured, userID)
-			if len(p.captured) == 0 {
-				p.captured = nil
-			}
+		delete(p.captured, userID)
+		if len(p.captured) == 0 {
+			p.captured = nil
 		}
 		return 0
 	}
@@ -776,7 +1137,7 @@ func (p *policyEngine) ackUser(userID string, maxBytes int64) int64 {
 		take = maxBytes
 	}
 	p.acked[userID] += take
-	if p.captured != nil && p.acked[userID] >= target {
+	if p.acked[userID] >= target {
 		delete(p.captured, userID)
 		if len(p.captured) == 0 {
 			p.captured = nil
@@ -785,8 +1146,26 @@ func (p *policyEngine) ackUser(userID string, maxBytes int64) int64 {
 	return take
 }
 
-func (p *policyEngine) lookupUUID(id string) (UserSpec, bool) {
-	return p.lookupUUIDForInbound("", id)
+func (p *policyEngine) discardUser(userID string) {
+	if p == nil || userID == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.acked == nil {
+		p.acked = map[string]int64{}
+	}
+	if ctr := p.usedCtr[userID]; ctr != nil {
+		if cur := ctr.Load(); cur > p.acked[userID] {
+			p.acked[userID] = cur
+		}
+	}
+	if p.captured != nil {
+		delete(p.captured, userID)
+		if len(p.captured) == 0 {
+			p.captured = nil
+		}
+	}
 }
 
 func (p *policyEngine) lookupUUIDForInbound(inboundID, id string) (UserSpec, bool) {
@@ -828,23 +1207,51 @@ func (p *policyEngine) lookupUUIDForInbound(inboundID, id string) (UserSpec, boo
 }
 
 func (p *policyEngine) mapStatName(name string) string {
-	if id := p.knownUserID(name); id != "" {
+	return p.mapStatNameForInbound("", name)
+}
+
+func (p *policyEngine) mapStatNameForInbound(inboundTag, name string) string {
+	if id := p.knownUserIDForInbound(inboundTag, name); id != "" {
 		return id
 	}
 	return strings.TrimSpace(name)
 }
 
-func (p *policyEngine) knownUserID(name string) string {
+func (p *policyEngine) knownUserIDForInbound(inboundTag, name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
 	}
+	if p.lookupState(name) != nil {
+		return name
+	}
+	inID := ""
+	if inboundTag != "" {
+		inID = p.inboundIDForTag(inboundTag)
+	}
+	lower := strings.ToLower(name)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if inID != "" {
+		for _, u := range p.users {
+			if !grantedOn(u, inID) {
+				continue
+			}
+			if user, _, ok := socksIdentity(u); ok && user == name {
+				return u.ID
+			}
+			if strings.TrimSpace(u.Username) == name {
+				return u.ID
+			}
+			if id := vlessUUID(u); id != "" && strings.ToLower(id) == lower {
+				return u.ID
+			}
+		}
+	}
 	if spec, ok := p.byLogin[name]; ok {
 		return spec.ID
 	}
-	if spec, ok := p.byUUID[strings.ToLower(name)]; ok {
+	if spec, ok := p.byUUID[lower]; ok {
 		return spec.ID
 	}
 	for _, u := range p.users {
@@ -933,12 +1340,56 @@ func coreOwnedTLS(in InboundSpec, users []UserSpec) bool {
 	return inboundPresentsTLS(in) && userFlowVision(users, in.ID)
 }
 
-// policyExitNeeded is the quota SOCKS hop after the core decrypts TLS.
-// Xray Reality/Vision bind the public port and go freedom (3x-ui); SOCKS
-// would accept TCP then drop HTTP/3. sing-box has no Vision splice, so it
-// still meters Reality through SOCKS.
-func policyExitNeeded(in InboundSpec, users []UserSpec, xray bool) bool {
-	return !xray && coreOwnedTLS(in, users)
+func outboundUsesWSQuery(tag string, outbounds []OutboundSpec, seen map[string]bool) bool {
+	if tag == "" || tag == "direct" || tag == "block" || seen[tag] {
+		return false
+	}
+	spec, ok := findOutboundSpec(tag, outbounds)
+	if !ok || !spec.Enabled {
+		return false
+	}
+	seen[tag] = true
+	if chainGroupProtocol(spec.Protocol) {
+		for _, member := range parseChainGroup(spec).Members {
+			if outboundUsesWSQuery(member, outbounds, seen) {
+				return true
+			}
+		}
+	}
+	if via := outboundViaTag(spec.SettingsJSON); via != "" {
+		if outboundUsesWSQuery(via, outbounds, seen) {
+			return true
+		}
+	}
+	if hop, ok := hopFromOutbound(spec); ok && hop.Protocol == "vless" && hop.Transport == "ws" && strings.Contains(hop.WSPath, "?") {
+		return true
+	}
+	return false
+}
+
+// policyExitNeededForRoutes handles the sole remaining sing-box policy-exit
+// fallback: VLESS WebSocket outbounds with a query string in ws_path (upstream
+// sing-box v2raywebsocket percent-encodes '?' into the URL path).
+func policyExitNeededForRoutes(in InboundSpec, users []UserSpec, outbounds []OutboundSpec, routes []RouteSpec) bool {
+	if !coreOwnedTLS(in, users) || len(routes) == 0 || len(outbounds) == 0 {
+		return false
+	}
+	for _, row := range routes {
+		if !row.Enabled {
+			continue
+		}
+		rule, err := parseCompiledRouteRule(row.RuleJSON)
+		if err != nil {
+			continue
+		}
+		if rule.InboundID != "" && rule.InboundID != in.ID {
+			continue
+		}
+		if outboundUsesWSQuery(rule.OutboundID, outbounds, map[string]bool{}) {
+			return true
+		}
+	}
+	return false
 }
 
 func policyExitTag(userID string) string {
@@ -1203,22 +1654,7 @@ func stripRuleScope(rule map[string]any, inboundKey, userKey string) map[string]
 	return wr
 }
 
-func constrainPolicyRule(rule map[string]any, inboundKey, userKey, outboundKey string, inTags, userNames []string, outTag string, xray bool) map[string]any {
-	if xray {
-		wr := cloneAnyMap(rule)
-		if wr == nil {
-			wr = map[string]any{}
-		}
-		wr["type"] = "field"
-		wr[inboundKey] = inTags
-		if len(userNames) > 0 {
-			wr[userKey] = xrayUserMatchValues(userNames)
-		} else {
-			delete(wr, userKey)
-		}
-		wr[outboundKey] = outTag
-		return wr
-	}
+func constrainPolicyRule(rule map[string]any, inboundKey, userKey, outboundKey string, inTags, userNames []string, outTag string) map[string]any {
 	match := map[string]any{}
 	if len(inTags) > 0 {
 		match[inboundKey] = inTags
@@ -1348,14 +1784,15 @@ func outboundIsBlock(ob map[string]any, tag string) bool {
 	}
 }
 
-func attachPolicyExit(obs, rules []map[string]any, users []UserSpec, policyTags []string, xray bool, specs []OutboundSpec) ([]map[string]any, []map[string]any, []frontSpec, []map[string]any, error) {
+func attachPolicyExit(obs, rules []map[string]any, users []UserSpec, policyTags []string, specs []OutboundSpec) ([]map[string]any, []map[string]any, []frontSpec, []map[string]any, error) {
 	if len(policyTags) == 0 {
 		return obs, rules, nil, nil, nil
 	}
-	inboundKey, outboundKey, userKey := "inbound", "outbound", "auth_user"
-	if xray {
-		inboundKey, outboundKey, userKey = "inboundTag", "outboundTag", "user"
-	}
+	const (
+		inboundKey  = "inbound"
+		outboundKey = "outbound"
+		userKey     = "auth_user"
+	)
 	type chainListen struct {
 		hops []egressHop
 		port int
@@ -1391,26 +1828,14 @@ func attachPolicyExit(obs, rules []map[string]any, users []UserSpec, policyTags 
 		if !ok {
 			return
 		}
-		if xray {
-			obs = append(obs, map[string]any{
-				"protocol": "socks",
-				"tag":      tag,
-				"settings": map[string]any{"servers": []map[string]any{{
-					"address": "127.0.0.1",
-					"port":    port,
-					"users":   []map[string]any{{"user": user, "pass": pass}},
-				}}},
-			})
-		} else {
-			obs = append(obs, map[string]any{
-				"type":        "socks",
-				"tag":         tag,
-				"server":      "127.0.0.1",
-				"server_port": port,
-				"username":    user,
-				"password":    pass,
-			})
-		}
+		obs = append(obs, map[string]any{
+			"type":        "socks",
+			"tag":         tag,
+			"server":      "127.0.0.1",
+			"server_port": port,
+			"username":    user,
+			"password":    pass,
+		})
 		added[tag] = struct{}{}
 	}
 	var coreIn []map[string]any
@@ -1433,36 +1858,17 @@ func attachPolicyExit(obs, rules []map[string]any, users []UserSpec, policyTags 
 			return nil, err
 		}
 		tag := "nodemgt-core-" + outTag
-		if xray {
-			coreIn = append(coreIn, map[string]any{
-				"tag":      tag,
-				"listen":   "127.0.0.1",
-				"port":     port,
-				"protocol": "socks",
-				"settings": map[string]any{
-					"auth":     "password",
-					"accounts": []map[string]string{{"user": loopUser, "pass": loopPass}},
-					"udp":      true,
-				},
-			})
-			detourRules = append(detourRules, map[string]any{
-				"type":        "field",
-				"inboundTag":  []string{tag},
-				"outboundTag": outTag,
-			})
-		} else {
-			coreIn = append(coreIn, map[string]any{
-				"type":        "socks",
-				"tag":         tag,
-				"listen":      "127.0.0.1",
-				"listen_port": port,
-				"users":       []map[string]string{{"username": loopUser, "password": loopPass}},
-			})
-			detourRules = append(detourRules, map[string]any{
-				"inbound":  []string{tag},
-				"outbound": outTag,
-			})
-		}
+		coreIn = append(coreIn, map[string]any{
+			"type":        "socks",
+			"tag":         tag,
+			"listen":      "127.0.0.1",
+			"listen_port": port,
+			"users":       []map[string]string{{"username": loopUser, "password": loopPass}},
+		})
+		detourRules = append(detourRules, map[string]any{
+			"inbound":  []string{tag},
+			"outbound": outTag,
+		})
 		hops := []egressHop{{
 			Protocol: "socks",
 			Addr:     net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
@@ -1526,7 +1932,7 @@ func attachPolicyExit(obs, rules []map[string]any, users []UserSpec, policyTags 
 		targets := policyRuleMatchUsers(rule, userKey, live)
 		for _, u := range targets {
 			names := policyUserMatchNames(u, origUsers)
-			wrapped = append(wrapped, constrainPolicyRule(rule, inboundKey, userKey, outboundKey, policyIn, names, ensureVia(outTag, u.ID), xray))
+			wrapped = append(wrapped, constrainPolicyRule(rule, inboundKey, userKey, outboundKey, policyIn, names, ensureVia(outTag, u.ID)))
 		}
 		if !ruleHasDestFilter(rule) && !hadUsers {
 			for _, tag := range policyIn {
@@ -1545,15 +1951,11 @@ func attachPolicyExit(obs, rules []map[string]any, users []UserSpec, policyTags 
 	}
 	if len(uncovered) > 0 {
 		for _, u := range live {
-			item := map[string]any{
+			wrapped = append(wrapped, map[string]any{
 				inboundKey:  uncovered,
 				userKey:     []string{u.ID},
 				outboundKey: ensureVia("direct", u.ID),
-			}
-			if xray {
-				item["type"] = "field"
-			}
-			wrapped = append(wrapped, item)
+			})
 		}
 	}
 	if chainErr != nil {
@@ -1634,50 +2036,86 @@ func newFrontSpec(listen, dest, proto string, in InboundSpec, users []UserSpec, 
 	}
 	identity := identityFront(in, users)
 	return frontSpec{
-		InboundID:        in.ID,
-		Addr:             listen,
-		Dest:             dest,
-		Protocol:         proto,
-		Identity:         identity,
-		ProxyProtocol:    sendProxy && !identity,
-		AllowTransparent: strings.EqualFold(proto, "http") && inboundAllowTransparent(in),
-		TLS:              inboundServerTLS(in),
-		Network:          network,
-		WSPath:           inboundWSPath(in),
+		InboundID:     in.ID,
+		Addr:          listen,
+		Dest:          dest,
+		Protocol:      proto,
+		Identity:      identity,
+		ProxyProtocol: sendProxy && !identity,
+		TLS:           inboundServerTLS(in),
+		Network:       network,
+		WSPath:        inboundWSPath(in),
 	}
 }
 
-func inboundsNeedCoreRestart(inbounds []InboundSpec, users []UserSpec) bool {
-	for _, in := range inbounds {
-		if identityFront(in, users) || coreOwnedTLS(in, users) {
-			continue
-		}
-		return true
+func loopbackPortFromAddr(addr string) int {
+	if addr == "" {
+		return 0
 	}
-	return false
+	h, pStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0
+	}
+	ip := net.ParseIP(strings.Trim(h, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		return 0
+	}
+	p, err := strconv.Atoi(pStr)
+	if err != nil || p <= 0 {
+		return 0
+	}
+	return p
 }
 
-func coreOwnedTLSInbounds(inbounds []InboundSpec, users []UserSpec) bool {
-	for _, in := range inbounds {
-		if coreOwnedTLS(in, users) {
-			return true
+func preRegisterFrontLoopbackPorts(fronts []frontSpec) func() {
+	var registered []int
+	add := func(addr string) {
+		if p := loopbackPortFromAddr(addr); p > 0 {
+			registerInternalLoopbackPort(p)
+			registered = append(registered, p)
 		}
 	}
-	return false
+	for _, spec := range fronts {
+		add(spec.Dest)
+		if spec.Exit {
+			add(spec.Addr)
+			for _, hop := range spec.Egress {
+				add(hop.Addr)
+			}
+		}
+	}
+	return func() {
+		for _, p := range registered {
+			unregisterInternalLoopbackPort(p)
+		}
+	}
 }
 
 func startPolicyFronts(policy *policyEngine, specs []frontSpec) ([]*spliceFront, error) {
 	var started []*spliceFront
 	for _, spec := range specs {
 		spec := spec
-		ln, err := listenFront(spec.Addr)
+		ln, err := listenFrontSpec(spec.Addr, spec.DualStack)
 		if err != nil {
 			for _, f := range started {
 				f.close()
 			}
 			return nil, err
 		}
-		front := &spliceFront{ln: ln}
+		front := &spliceFront{ln: ln, sem: make(chan struct{}, frontMaxConns)}
+		regPort := func(addr string) {
+			if p := loopbackPortFromAddr(addr); p > 0 {
+				front.internalPorts = append(front.internalPorts, p)
+				registerInternalLoopbackPort(p)
+			}
+		}
+		regPort(spec.Dest)
+		if spec.Exit {
+			regPort(spec.Addr)
+			for _, hop := range spec.Egress {
+				regPort(hop.Addr)
+			}
+		}
 		switch {
 		case spec.Exit:
 			go servePolicyExit(front, spec, policy)
@@ -1697,8 +2135,8 @@ func startPolicyFronts(policy *policyEngine, specs []frontSpec) ([]*spliceFront,
 
 func serveSplice(front *spliceFront, spec frontSpec) {
 	for {
-		client, err := front.ln.Accept()
-		if err != nil {
+		client, ok := acceptFrontConn(front, front.ln)
+		if !ok {
 			return
 		}
 		front.spawnTracked(client, func() {
@@ -1707,7 +2145,10 @@ func serveSplice(front *spliceFront, spec frontSpec) {
 				_ = client.Close()
 				return
 			}
-			front.track(backend)
+			if !front.track(backend) {
+				_ = client.Close()
+				return
+			}
 			defer front.drop(backend)
 			defer client.Close()
 			defer backend.Close()
@@ -1755,7 +2196,9 @@ func spliceHalfClose(client, backend net.Conn) {
 }
 
 func copyIdle(dst, src net.Conn, idle *atomic.Int64) {
-	buf := make([]byte, 32*1024)
+	bp := copyBufPool.Get().(*[]byte)
+	buf := *bp
+	defer copyBufPool.Put(bp)
 	for {
 		if d := time.Duration(idle.Load()); d > 0 {
 			_ = src.SetReadDeadline(time.Now().Add(d))
@@ -1785,14 +2228,10 @@ func armSpliceIdle(src net.Conn, idle *atomic.Int64, wait time.Duration) {
 	_ = src.SetReadDeadline(time.Now().Add(wait))
 }
 
-func serveIdentitySplice(front *spliceFront, dest string, policy *policyEngine) {
-	serveIdentitySpliceSpec(front, frontSpec{Dest: dest}, policy)
-}
-
 func serveIdentitySpliceSpec(front *spliceFront, spec frontSpec, policy *policyEngine) {
 	for {
-		client, err := front.ln.Accept()
-		if err != nil {
+		client, ok := acceptFrontConn(front, front.ln)
+		if !ok {
 			return
 		}
 		front.spawnTracked(client, func() { handleIdentitySOCKSSpec(front, client, spec, policy) })
@@ -1805,26 +2244,47 @@ func serveIdentityHTTP(front *spliceFront, spec frontSpec, policy *policyEngine)
 		ln = tls.NewListener(ln, spec.TLS)
 	}
 	for {
-		client, err := ln.Accept()
-		if err != nil {
+		client, ok := acceptFrontConn(front, ln)
+		if !ok {
 			return
 		}
 		front.spawnTracked(client, func() { handleIdentityHTTPSpec(front, client, spec, policy) })
 	}
 }
 
-func handleIdentityHTTP(front *spliceFront, client net.Conn, dest string, policy *policyEngine) {
-	handleIdentityHTTPSpec(front, client, frontSpec{Dest: dest}, policy)
+const maxProxyHeaderBytes = 64 << 10
+
+type headerLimitReader struct {
+	r      io.Reader
+	rem    int64
+	active bool
+}
+
+func (h *headerLimitReader) Read(p []byte) (int, error) {
+	if !h.active {
+		return h.r.Read(p)
+	}
+	if h.rem <= 0 {
+		return 0, fmt.Errorf("proxy request headers too large")
+	}
+	if int64(len(p)) > h.rem {
+		p = p[:h.rem]
+	}
+	n, err := h.r.Read(p)
+	h.rem -= int64(n)
+	return n, err
 }
 
 func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec, policy *policyEngine) {
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
-	cr := bufio.NewReader(client)
+	hr := &headerLimitReader{r: client, rem: maxProxyHeaderBytes, active: true}
+	cr := bufio.NewReader(hr)
 	req, err := http.ReadRequest(cr)
 	if err != nil {
 		return
 	}
+	hr.active = false
 	user, pass, ok := proxyBasicAuth(req)
 	if !ok {
 		writeProxyStatus(client, http.StatusProxyAuthRequired, map[string]string{"Proxy-Authenticate": `Basic realm="nodemgt"`})
@@ -1842,7 +2302,7 @@ func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec
 		return
 	}
 	defer releaseIP()
-	sessID := fmt.Sprintf("%s-%d", spec.ID, time.Now().UnixNano())
+	sessID := newFrontSessionID(spec.ID)
 	policy.trackSession(&sessions.Session{ID: sessID, UserID: spec.ID, Conn: client})
 	defer policy.sess.Remove(sessID)
 	backend, err := net.DialTimeout("tcp", fspec.Dest, 2*time.Second)
@@ -1850,23 +2310,78 @@ func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec
 		writeProxyStatus(client, http.StatusBadGateway, nil)
 		return
 	}
-	front.track(backend)
+	if !front.track(backend) {
+		writeProxyStatus(client, http.StatusServiceUnavailable, nil)
+		return
+	}
 	defer front.drop(backend)
 	defer backend.Close()
 	_ = backend.SetDeadline(time.Now().Add(3 * time.Second))
-	if !fspec.PreserveIdentity {
-		if builtPass, ok := fspec.BuiltLogins[user]; !ok || builtPass != pass {
-			if fspec.LoopUser != "" {
-				token := base64.StdEncoding.EncodeToString([]byte(fspec.LoopUser + ":" + fspec.LoopPass))
-				req.Header.Set("Proxy-Authorization", "Basic "+token)
+	if !fspec.PreserveIdentity && fspec.LoopUser != "" {
+		token := base64.StdEncoding.EncodeToString([]byte(fspec.LoopUser + ":" + fspec.LoopPass))
+		req.Header.Set("Proxy-Authorization", "Basic "+token)
+	}
+	var untrackReq func()
+	var reqWriter *policyMeterWriter
+	if req.Method != http.MethodConnect && strings.EqualFold(req.Method, http.MethodConnect) {
+		writeProxyStatus(client, http.StatusBadRequest, nil)
+		return
+	}
+	isConnect := req.Method == http.MethodConnect
+	var writeDst io.Writer = backend
+	if isConnect {
+		if req.ContentLength != 0 || len(req.TransferEncoding) > 0 {
+			writeProxyStatus(client, http.StatusBadRequest, nil)
+			return
+		}
+		req.Body = http.NoBody
+		req.ContentLength = 0
+		req.TransferEncoding = nil
+		req.Header.Del("Content-Length")
+		req.Header.Del("Transfer-Encoding")
+	} else {
+		// Prevent HTTP keep-alive reuse across the spliced socket so every
+		// subsequent HTTP proxy request must re-authenticate on a fresh session.
+		req.Close = true
+		req.Header.Set("Connection", "close")
+		req.Header.Set("Proxy-Connection", "close")
+		if policy != nil {
+			_ = backend.SetDeadline(time.Time{})
+			if req.Body != nil && req.Body != http.NoBody {
+				_ = client.SetDeadline(time.Time{})
 			}
+			reqStop := make(chan struct{})
+			var reqStopOnce sync.Once
+			closeReqStop := func() { reqStopOnce.Do(func() { close(reqStop) }) }
+			if policy.sess != nil {
+				untrackReq = policy.sess.Track(spec.ID, spliceAbortCloser{
+					closeStop: closeReqStop,
+					client:    client,
+					backend:   backend,
+				})
+			}
+			reqWriter = &policyMeterWriter{
+				w:      backend,
+				userID: spec.ID,
+				policy: policy,
+				stop:   reqStop,
+			}
+			writeDst = reqWriter
 		}
 	}
-	if err := req.WriteProxy(backend); err != nil {
+	writeErr := req.WriteProxy(writeDst)
+	if untrackReq != nil {
+		untrackReq()
+	}
+	if reqWriter != nil && reqWriter.exhausted {
+		policy.deny(spec.ID)
+		return
+	}
+	if writeErr != nil {
 		return
 	}
 	br := bufio.NewReader(backend)
-	if strings.EqualFold(req.Method, http.MethodConnect) {
+	if isConnect {
 		head, status, err := readHTTPHead(br)
 		if err != nil {
 			return
@@ -1877,36 +2392,109 @@ func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec
 		if status != http.StatusOK {
 			return
 		}
+		_ = client.SetDeadline(time.Time{})
+		_ = backend.SetDeadline(time.Time{})
+		splicePolicy(client, backend, cr, br, spec.ID, policy)
+		return
 	}
+	// For non-CONNECT requests, close client->backend half so pipelined HTTP
+	// requests cannot bypass Proxy-Authorization re-checking on this socket.
+	closeWrite(backend)
 	_ = client.SetDeadline(time.Time{})
 	_ = backend.SetDeadline(time.Time{})
-	splicePolicy(client, backend, cr, br, spec.ID, policy)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	closeStop := func() { stopOnce.Do(func() { close(stop) }) }
+	if policy != nil && policy.sess != nil {
+		untrackResp := policy.sess.Track(spec.ID, spliceAbortCloser{
+			closeStop: closeStop,
+			client:    client,
+			backend:   backend,
+		})
+		defer untrackResp()
+	}
+	policyCopy(client, br, spec.ID, policy, stop)
+	closeStop()
+}
+
+type policyMeterWriter struct {
+	w         io.Writer
+	userID    string
+	policy    *policyEngine
+	stop      <-chan struct{}
+	exhausted bool
+}
+
+func (w *policyMeterWriter) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		if w.exhausted {
+			w.policy.deny(w.userID)
+			return total, io.ErrShortWrite
+		}
+		allowed, exhausted, ok := w.policy.takeBytesEx(w.userID, len(p), w.stop)
+		if !ok || allowed <= 0 {
+			if exhausted {
+				w.policy.deny(w.userID)
+			}
+			return total, io.ErrShortWrite
+		}
+		n, err := w.w.Write(p[:allowed])
+		total += n
+		if err != nil {
+			if exhausted {
+				w.exhausted = true
+			}
+			return total, err
+		}
+		if n < allowed {
+			if exhausted {
+				w.exhausted = true
+			}
+			return total, io.ErrShortWrite
+		}
+		p = p[allowed:]
+		if exhausted {
+			w.exhausted = true
+			if len(p) > 0 {
+				w.policy.deny(w.userID)
+				return total, io.ErrShortWrite
+			}
+		}
+	}
+	return total, nil
 }
 
 func readHTTPHead(r *bufio.Reader) ([]byte, int, error) {
+	const maxHead = 8192
 	var buf []byte
-	tmp := make([]byte, 1)
-	for len(buf) < 8192 {
-		if _, err := io.ReadFull(r, tmp); err != nil {
+	for len(buf) < maxHead {
+		line, err := r.ReadSlice('\n')
+		if len(buf)+len(line) > maxHead {
+			return nil, 0, fmt.Errorf("http head")
+		}
+		buf = append(buf, line...)
+		if err != nil {
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
 			return nil, 0, err
 		}
-		buf = append(buf, tmp[0])
-		if !bytes.HasSuffix(buf, []byte("\r\n\r\n")) {
-			continue
+		if bytes.HasSuffix(buf, []byte("\r\n\r\n")) {
+			status := string(buf)
+			if i := strings.Index(status, "\r\n"); i > 0 {
+				status = status[:i]
+			}
+			parts := strings.SplitN(status, " ", 3)
+			if len(parts) < 2 {
+				return buf, 0, fmt.Errorf("http status")
+			}
+			code, err := strconv.Atoi(parts[1])
+			if err != nil {
+				return buf, 0, err
+			}
+			return buf, code, nil
 		}
-		status := string(buf)
-		if i := strings.Index(status, "\r\n"); i > 0 {
-			status = status[:i]
-		}
-		parts := strings.SplitN(status, " ", 3)
-		if len(parts) < 2 {
-			return buf, 0, fmt.Errorf("http status")
-		}
-		code, err := strconv.Atoi(parts[1])
-		if err != nil {
-			return buf, 0, err
-		}
-		return buf, code, nil
 	}
 	return nil, 0, fmt.Errorf("http head")
 }
@@ -1940,8 +2528,8 @@ func writeProxyStatus(w io.Writer, status int, extra map[string]string) {
 
 func servePolicyExit(front *spliceFront, spec frontSpec, policy *policyEngine) {
 	for {
-		client, err := front.ln.Accept()
-		if err != nil {
+		client, ok := acceptFrontConn(front, front.ln)
+		if !ok {
 			return
 		}
 		front.spawnTracked(client, func() { handlePolicyExitSOCKS(front, client, policy, spec.Egress) })
@@ -1979,7 +2567,7 @@ func handlePolicyExitSOCKS(front *spliceFront, client net.Conn, policy *policyEn
 	if err != nil {
 		return
 	}
-	sessID := fmt.Sprintf("%s-%d", spec.ID, time.Now().UnixNano())
+	sessID := newFrontSessionID(spec.ID)
 	policy.trackSession(&sessions.Session{ID: sessID, UserID: spec.ID, Conn: client, HideIP: true})
 	defer policy.sess.Remove(sessID)
 	if socks5Cmd(req) == 0x03 {
@@ -1996,7 +2584,10 @@ func handlePolicyExitSOCKS(front *spliceFront, client net.Conn, policy *policyEn
 		_, _ = client.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	front.track(backend)
+	if !front.track(backend) {
+		_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
 	defer front.drop(backend)
 	defer backend.Close()
 	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
@@ -2008,6 +2599,9 @@ func handlePolicyExitSOCKS(front *spliceFront, client net.Conn, policy *policyEn
 }
 
 func dialThroughEgress(hops []egressHop, dest, stack string) (net.Conn, error) {
+	if isBlockedDestAddr(dest) {
+		return nil, fmt.Errorf("blocked destination")
+	}
 	if len(hops) == 0 {
 		return dialTCPWithStack(dest, stack, 2*time.Second)
 	}
@@ -2035,10 +2629,7 @@ func dialThroughEgress(hops []egressHop, dest, stack string) (net.Conn, error) {
 func hopConnect(conn net.Conn, hop egressHop, dest string) (net.Conn, error) {
 	switch strings.ToLower(hop.Protocol) {
 	case "http":
-		if err := httpProxyConnect(conn, hop, dest); err != nil {
-			return nil, err
-		}
-		return conn, nil
+		return httpProxyConnect(conn, hop, dest)
 	case "vless":
 		stream, err := wrapHopSecurity(conn, hop)
 		if err != nil {
@@ -2197,7 +2788,10 @@ func vlessConnectRequest(id []byte, dest string) ([]byte, error) {
 	return append(append(req, 2, byte(len(host))), host...), nil
 }
 
-func socks5ClientConnect(conn net.Conn, user, pass, dest string) error {
+func socks5ClientHandshake(conn net.Conn, user, pass string) error {
+	if len(user) > 255 || len(pass) > 255 {
+		return fmt.Errorf("socks auth length")
+	}
 	setTCPNoDelay(conn)
 	if user != "" {
 		if _, err := conn.Write([]byte{0x05, 0x02, 0x00, 0x02}); err != nil {
@@ -2215,12 +2809,12 @@ func socks5ClientConnect(conn net.Conn, user, pass, dest string) error {
 	}
 	switch method[1] {
 	case 0x00:
+		return nil
 	case 0x02:
-		req := []byte{0x01, byte(len(user))}
-		req = append(req, user...)
-		req = append(req, byte(len(pass)))
-		req = append(req, pass...)
-		if _, err := conn.Write(req); err != nil {
+		if user == "" {
+			return fmt.Errorf("socks method")
+		}
+		if _, err := conn.Write(socks5UserPassBytes(user, pass)); err != nil {
 			return err
 		}
 		auth := make([]byte, 2)
@@ -2230,8 +2824,15 @@ func socks5ClientConnect(conn net.Conn, user, pass, dest string) error {
 		if auth[1] != 0 {
 			return fmt.Errorf("socks auth")
 		}
+		return nil
 	default:
 		return fmt.Errorf("socks method")
+	}
+}
+
+func socks5ClientConnect(conn net.Conn, user, pass, dest string) error {
+	if err := socks5ClientHandshake(conn, user, pass); err != nil {
+		return err
 	}
 	req, err := socks5ConnectRequest(dest)
 	if err != nil {
@@ -2286,26 +2887,40 @@ func socks5SkipReply(r io.Reader) error {
 	if head[0] != 0x05 || head[1] != 0 {
 		return fmt.Errorf("socks reply")
 	}
-	switch head[3] {
-	case 0x01:
-		_, err := io.ReadFull(r, make([]byte, 6))
-		return err
-	case 0x04:
-		_, err := io.ReadFull(r, make([]byte, 18))
-		return err
-	case 0x03:
-		n := make([]byte, 1)
-		if _, err := io.ReadFull(r, n); err != nil {
-			return err
-		}
-		_, err := io.ReadFull(r, make([]byte, int(n[0])+2))
-		return err
-	default:
-		return fmt.Errorf("socks atyp")
-	}
+	_, err := readSOCKS5AddrTail(r, head[3])
+	return err
 }
 
-func httpProxyConnect(conn net.Conn, hop egressHop, dest string) error {
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func validProxyDest(dest string) bool {
+	if dest == "" || len(dest) > 300 {
+		return false
+	}
+	for i := 0; i < len(dest); i++ {
+		if dest[i] <= 0x20 || dest[i] >= 0x7f {
+			return false
+		}
+	}
+	host, portStr, err := net.SplitHostPort(dest)
+	if err != nil || host == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port > 0 && port <= 65535
+}
+
+func httpProxyConnect(conn net.Conn, hop egressHop, dest string) (net.Conn, error) {
+	if !validProxyDest(dest) {
+		return nil, fmt.Errorf("invalid proxy dest")
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", dest, dest)
 	if hop.User != "" {
@@ -2314,28 +2929,20 @@ func httpProxyConnect(conn net.Conn, hop egressHop, dest string) error {
 	}
 	b.WriteString("\r\n")
 	if _, err := io.WriteString(conn, b.String()); err != nil {
-		return err
+		return nil, err
 	}
-	var buf []byte
-	tmp := make([]byte, 1)
-	for len(buf) < 8192 {
-		if _, err := io.ReadFull(conn, tmp); err != nil {
-			return err
-		}
-		buf = append(buf, tmp[0])
-		if bytes.HasSuffix(buf, []byte("\r\n\r\n")) {
-			status := string(buf)
-			if i := strings.Index(status, "\r\n"); i > 0 {
-				status = status[:i]
-			}
-			parts := strings.SplitN(status, " ", 3)
-			if len(parts) < 2 || parts[1] != "200" {
-				return fmt.Errorf("http connect")
-			}
-			return nil
-		}
+	br := bufio.NewReaderSize(conn, 1024)
+	_, code, err := readHTTPHead(br)
+	if err != nil {
+		return nil, err
 	}
-	return fmt.Errorf("http head")
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("http connect")
+	}
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, r: br}, nil
+	}
+	return conn, nil
 }
 
 func socks5Cmd(req []byte) byte {
@@ -2373,15 +2980,16 @@ func socks5Dest(req []byte) (string, error) {
 			return "", fmt.Errorf("socks domain")
 		}
 		host := string(req[5 : 5+n])
+		for i := 0; i < len(host); i++ {
+			if host[i] <= 0x20 || host[i] >= 0x7f {
+				return "", fmt.Errorf("socks domain")
+			}
+		}
 		port := binary.BigEndian.Uint16(req[5+n : 7+n])
 		return net.JoinHostPort(host, strconv.Itoa(int(port))), nil
 	default:
 		return "", fmt.Errorf("socks atyp")
 	}
-}
-
-func handleIdentitySOCKS(front *spliceFront, client net.Conn, dest string, policy *policyEngine) {
-	handleIdentitySOCKSSpec(front, client, frontSpec{Dest: dest}, policy)
 }
 
 func handleIdentitySOCKSSpec(front *spliceFront, client net.Conn, fspec frontSpec, policy *policyEngine) {
@@ -2415,7 +3023,7 @@ func handleIdentitySOCKSSpec(front *spliceFront, client net.Conn, fspec frontSpe
 		return
 	}
 	defer releaseIP()
-	sessID := fmt.Sprintf("%s-%d", spec.ID, time.Now().UnixNano())
+	sessID := newFrontSessionID(spec.ID)
 	policy.trackSession(&sessions.Session{ID: sessID, UserID: spec.ID, Conn: client})
 	defer policy.sess.Remove(sessID)
 	backend, err := net.DialTimeout("tcp", fspec.Dest, 2*time.Second)
@@ -2423,20 +3031,19 @@ func handleIdentitySOCKSSpec(front *spliceFront, client net.Conn, fspec frontSpe
 		_, _ = client.Write([]byte{0x01, 0x01})
 		return
 	}
-	front.track(backend)
+	if !front.track(backend) {
+		_, _ = client.Write([]byte{0x01, 0x01})
+		return
+	}
 	defer front.drop(backend)
 	defer backend.Close()
 	_ = backend.SetDeadline(time.Now().Add(3 * time.Second))
 	br := bufio.NewReader(backend)
 	backUser, backPass := user, pass
 	backGreeting := greeting
-	if !fspec.PreserveIdentity {
-		if builtPass, ok := fspec.BuiltLogins[user]; !ok || builtPass != pass {
-			if fspec.LoopUser != "" {
-				backUser, backPass = fspec.LoopUser, fspec.LoopPass
-				backGreeting = []byte{0x05, 0x01, 0x02}
-			}
-		}
+	if !fspec.PreserveIdentity && fspec.LoopUser != "" {
+		backUser, backPass = fspec.LoopUser, fspec.LoopPass
+		backGreeting = []byte{0x05, 0x01, 0x02}
 	}
 	if _, err := backend.Write(backGreeting); err != nil {
 		return
@@ -2460,6 +3067,24 @@ func handleIdentitySOCKSSpec(front *spliceFront, client net.Conn, fspec frontSpe
 	}
 	req, err := readSOCKS5AddrHead(cr)
 	if err != nil {
+		return
+	}
+	if len(req) >= 2 && req[0] == 0x05 && req[1] == 0x03 {
+		// Route SOCKS5 UDP ASSOCIATE through our metered, rate-limited,
+		// control-IP-pinned policy UDP handler so the backend core's internal
+		// loopback UDP relay port is never exposed directly to remote clients.
+		_ = backend.Close()
+		front.drop(backend)
+		handlePolicyExitUDP(front, client, policy, spec, []egressHop{{
+			Protocol: "socks",
+			Addr:     fspec.Dest,
+			User:     backUser,
+			Pass:     backPass,
+		}})
+		return
+	}
+	if len(req) < 2 || req[0] != 0x05 || req[1] != 0x01 {
+		_, _ = client.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	if _, err := backend.Write(req); err != nil {
@@ -2490,8 +3115,8 @@ func serveVLESSFront(front *spliceFront, spec frontSpec, policy *policyEngine) {
 		return
 	}
 	for {
-		client, err := ln.Accept()
-		if err != nil {
+		client, ok := acceptFrontConn(front, ln)
+		if !ok {
 			return
 		}
 		front.spawnTracked(client, func() { handleIdentityVLESSSpec(front, client, spec, policy) })
@@ -2503,12 +3128,18 @@ var wsUpgrader = websocket.Upgrader{
 }
 
 func serveVLESSWS(front *spliceFront, ln net.Listener, spec frontSpec, policy *policyEngine) {
-	path := spec.WSPath
-	if path == "" {
-		path = "/"
+	wantPath, _, _ := strings.Cut(strings.TrimSpace(spec.WSPath), "?")
+	if wantPath == "" {
+		wantPath = "/"
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasPrefix(wantPath, "/") {
+		wantPath = "/" + wantPath
+	}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if wantPath != "/" && r.URL.Path != wantPath {
+			http.NotFound(w, r)
+			return
+		}
 		wc, err := wsUpgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -2516,12 +3147,14 @@ func serveVLESSWS(front *spliceFront, ln net.Listener, spec frontSpec, policy *p
 		conn := newWSConn(wc)
 		front.spawnTracked(conn, func() { handleIdentityVLESSSpec(front, conn, spec, policy) })
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+		MaxHeaderBytes:    16 << 10,
+	}
+	front.setHTTPServer(srv)
 	_ = srv.Serve(ln)
-}
-
-func handleIdentityVLESS(front *spliceFront, client net.Conn, dest string, policy *policyEngine) {
-	handleIdentityVLESSSpec(front, client, frontSpec{Dest: dest}, policy)
 }
 
 func handleIdentityVLESSSpec(front *spliceFront, client net.Conn, fspec frontSpec, policy *policyEngine) {
@@ -2541,21 +3174,21 @@ func handleIdentityVLESSSpec(front *spliceFront, client net.Conn, fspec frontSpe
 		return
 	}
 	defer releaseIP()
-	sessID := fmt.Sprintf("%s-%d", spec.ID, time.Now().UnixNano())
+	sessID := newFrontSessionID(spec.ID)
 	policy.trackSession(&sessions.Session{ID: sessID, UserID: spec.ID, Conn: client})
 	defer policy.sess.Remove(sessID)
 	backend, err := net.DialTimeout("tcp", fspec.Dest, 2*time.Second)
 	if err != nil {
 		return
 	}
-	front.track(backend)
+	if !front.track(backend) {
+		return
+	}
 	defer front.drop(backend)
 	defer backend.Close()
-	if !fspec.PreserveIdentity {
-		if _, built := fspec.BuiltUUIDs[strings.ToLower(strings.TrimSpace(uuid))]; !built && fspec.LoopUUID != "" && len(header) >= 17 {
-			if loopBytes, err := parseUUIDBytes(fspec.LoopUUID); err == nil {
-				copy(header[1:17], loopBytes)
-			}
+	if !fspec.PreserveIdentity && fspec.LoopUUID != "" && len(header) >= 17 {
+		if loopBytes, err := parseUUIDBytes(fspec.LoopUUID); err == nil {
+			copy(header[1:17], loopBytes)
 		}
 	}
 	if _, err := backend.Write(header); err != nil {
@@ -2662,17 +3295,29 @@ func splicePolicy(client, backend net.Conn, cr, br io.Reader, userID string, pol
 }
 
 func policyCopy(dst io.Writer, src io.Reader, userID string, policy *policyEngine, stop <-chan struct{}) {
-	buf := make([]byte, 32*1024)
+	bp := copyBufPool.Get().(*[]byte)
+	buf := *bp
+	defer copyBufPool.Put(bp)
 	for {
 		n, err := src.Read(buf)
 		if n > 0 {
 			off := 0
 			for off < n {
-				got, ok := policy.takeBytes(userID, n-off, stop)
+				got, exhausted, ok := policy.takeBytesEx(userID, n-off, stop)
 				if !ok || got <= 0 {
+					if exhausted {
+						policy.deny(userID)
+					}
 					return
 				}
 				if _, werr := dst.Write(buf[off : off+got]); werr != nil {
+					if exhausted {
+						policy.deny(userID)
+					}
+					return
+				}
+				if exhausted {
+					policy.deny(userID)
 					return
 				}
 				off += got
@@ -2688,6 +3333,9 @@ func readVLESSRequest(r io.Reader) ([]byte, string, error) {
 	hdr := make([]byte, 18)
 	if _, err := io.ReadFull(r, hdr); err != nil {
 		return nil, "", err
+	}
+	if hdr[0] != 0 {
+		return nil, "", fmt.Errorf("vless version %d", hdr[0])
 	}
 	addonLen := int(hdr[17])
 	mid := make([]byte, addonLen+1+2+1)

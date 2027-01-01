@@ -26,8 +26,10 @@ func inboundStack(in InboundSpec) string {
 }
 
 func isWildcardListen(listen string) bool {
-	switch strings.ToLower(strings.TrimSpace(listen)) {
-	case "", "*", "0.0.0.0", "::", "[::]", "0.0.0.0,::", "::,0.0.0.0":
+	cleaned := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(listen)), " ", "")
+	cleaned = strings.ReplaceAll(cleaned, "[::]", "::")
+	switch cleaned {
+	case "", "*", "0.0.0.0", "::", "0.0.0.0,::", "::,0.0.0.0":
 		return true
 	default:
 		return false
@@ -126,7 +128,14 @@ var detectOverlappingWildcard = probeOverlappingWildcard
 func probeOverlappingWildcard(v4network string) []string {
 	switch strings.ToLower(strings.TrimSpace(v4network)) {
 	case "udp", "udp4", "udp6":
-		return probeOverlappingPacket("udp4", "udp6")
+		// Match sing-box (M.NetworkFromNetAddr("udp", ::) == "udp") and Xray:
+		// probing with "udp6" forces IPV6_V6ONLY=1 in Go's net package and misses
+		// dual-stack overlap on Linux (bindv6only=0), causing bind: address already in use.
+		v4 := strings.ToLower(strings.TrimSpace(v4network))
+		if v4 == "udp6" {
+			v4 = "udp4"
+		}
+		return probeOverlappingPacket(v4, "udp")
 	default:
 		network := strings.TrimSpace(v4network)
 		if network == "" {
@@ -186,7 +195,7 @@ func isAddrInUse(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, syscall.EADDRINUSE) {
+	if errors.Is(err, syscall.EADDRINUSE) || isPlatformAddrInUse(err) {
 		return true
 	}
 	s := err.Error()
@@ -196,17 +205,21 @@ func isAddrInUse(err error) bool {
 
 func inboundPublicFronts(in InboundSpec, dest, proto string, users []UserSpec, sendProxy bool) []frontSpec {
 	port := fmt.Sprintf("%d", in.Port)
-	hosts := publicListenHostsForProtocol(FrontListenHosts(inboundStack(in), in.Listen), true, false)
+	rawHosts := FrontListenHosts(inboundStack(in), in.Listen)
+	hosts := publicListenHostsForProtocol(rawHosts, true, false)
+	dualCollapsed := isDualWildcardHosts(rawHosts) && len(hosts) == 1 && hosts[0] == "::"
 	out := make([]frontSpec, 0, len(hosts))
 	for _, host := range hosts {
-		out = append(out, newFrontSpec(
+		spec := newFrontSpec(
 			net.JoinHostPort(unwrapListenHost(host), port),
 			dest,
 			proto,
 			in,
 			users,
 			sendProxy,
-		))
+		)
+		spec.DualStack = dualCollapsed
+		out = append(out, spec)
 	}
 	return out
 }

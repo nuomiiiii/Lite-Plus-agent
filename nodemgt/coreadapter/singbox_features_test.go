@@ -35,3 +35,24 @@ func TestSingBoxContextKeepsVLESS(t *testing.T) {
 		t.Fatalf("vless must stay linked: %v", err)
 	}
 }
+
+func TestSingBoxContextOmitsUnusedProtocols(t *testing.T) {
+	ctx := singBoxContext(context.Background())
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "tor-out", raw: `{"outbounds":[{"type":"tor","tag":"t"}]}`},
+		{name: "ssh-out", raw: `{"outbounds":[{"type":"ssh","tag":"s","server":"127.0.0.1","server_port":22}]}`},
+		{name: "snell-in", raw: `{"inbounds":[{"type":"snell","tag":"sn","listen":"127.0.0.1","listen_port":1080}]}`},
+		{name: "naive-in", raw: `{"inbounds":[{"type":"naive","tag":"nv","listen":"127.0.0.1","listen_port":443}]}`},
+		{name: "shadowtls-in", raw: `{"inbounds":[{"type":"shadowtls","tag":"st","listen":"127.0.0.1","listen_port":443}]}`},
+		{name: "hysteria-v1-in", raw: `{"inbounds":[{"type":"hysteria","tag":"hy1","listen":"127.0.0.1","listen_port":443}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := singjson.UnmarshalExtendedContext[option.Options](ctx, []byte(tc.raw)); err == nil {
+				t.Fatalf("%s should not be linked", tc.name)
+			}
+		})
+	}
+}

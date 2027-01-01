@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/nuomiiiii/lite-agent/nodemgt/geostore"
 )
 
 var geoAssetDir string
@@ -14,14 +16,29 @@ func SetGeoAssetDir(dir string) {
 }
 
 type geoMatch struct {
-	Geosite []string
-	Suffix  []string
-	Exact   []string
-	Keyword []string
-	Regex   []string
-	GeoIP   []string
-	Private bool
-	CIDRs   []string
+	Geosite       []string
+	Suffix        []string
+	Exact         []string
+	Keyword       []string
+	Regex         []string
+	GeoIP         []string
+	Private       bool
+	CIDRs         []string
+	DomainDropped bool
+	IPDropped     bool
+}
+
+func (m geoMatch) domainEmpty() bool {
+	return len(m.Geosite) == 0 && len(m.Suffix) == 0 && len(m.Exact) == 0 &&
+		len(m.Keyword) == 0 && len(m.Regex) == 0
+}
+
+func (m geoMatch) ipEmpty() bool {
+	return len(m.GeoIP) == 0 && !m.Private && len(m.CIDRs) == 0
+}
+
+func (m geoMatch) collapsed() bool {
+	return (m.DomainDropped && m.domainEmpty()) || (m.IPDropped && m.ipEmpty())
 }
 
 func CollectGeo(routes []RouteSpec) (geosite, geoip []string) {
@@ -57,9 +74,13 @@ func routeDomainIP(ruleJSON string) (domains, ips []string) {
 func parseGeoMatch(domains, ips []string) geoMatch {
 	var m geoMatch
 	for _, token := range domains {
-		kind, code, ok := cutGeoPrefix(token)
-		if ok && kind == "geosite" && code != "" {
-			m.Geosite = append(m.Geosite, strings.ToLower(code))
+		lower := strings.ToLower(strings.TrimSpace(token))
+		if strings.HasPrefix(lower, "geosite:") || strings.HasPrefix(lower, "geoip:") {
+			if kind, code, ok := cutGeoPrefix(token); ok && kind == "geosite" && code != "" {
+				m.Geosite = append(m.Geosite, strings.ToLower(code))
+			} else {
+				m.DomainDropped = true
+			}
 			continue
 		}
 		prefix, rest, ok := cutMatchPrefix(token)
@@ -79,14 +100,18 @@ func parseGeoMatch(domains, ips []string) geoMatch {
 		}
 	}
 	for _, token := range ips {
-		kind, code, ok := cutGeoPrefix(token)
-		if ok && kind == "geoip" && code != "" {
-			code = strings.ToLower(code)
-			if code == "private" {
-				m.Private = true
-				continue
+		lower := strings.ToLower(strings.TrimSpace(token))
+		if strings.HasPrefix(lower, "geoip:") || strings.HasPrefix(lower, "geosite:") {
+			if kind, code, ok := cutGeoPrefix(token); ok && kind == "geoip" && code != "" {
+				code = strings.ToLower(code)
+				if code == "private" {
+					m.Private = true
+				} else {
+					m.GeoIP = append(m.GeoIP, code)
+				}
+			} else {
+				m.IPDropped = true
 			}
-			m.GeoIP = append(m.GeoIP, code)
 			continue
 		}
 		m.CIDRs = append(m.CIDRs, token)
@@ -99,7 +124,11 @@ func cutGeoPrefix(token string) (kind, code string, ok bool) {
 	lower := strings.ToLower(token)
 	for _, prefix := range []string{"geosite:", "geoip:"} {
 		if strings.HasPrefix(lower, prefix) {
-			return strings.TrimSuffix(prefix, ":"), strings.TrimSpace(token[len(prefix):]), true
+			code = strings.TrimSpace(token[len(prefix):])
+			if !geostore.ValidCode(code) {
+				return "", "", false
+			}
+			return strings.TrimSuffix(prefix, ":"), code, true
 		}
 	}
 	return "", "", false
@@ -144,7 +173,7 @@ func geoRuleSetTag(kind, code string) string {
 }
 
 func geoRuleSetPath(kind, code string) string {
-	name := geoRuleSetTag(kind, code) + ".srs"
+	name := filepath.Base(geoRuleSetTag(kind, code) + ".srs")
 	if geoAssetDir == "" {
 		return name
 	}

@@ -5,9 +5,21 @@ package monitoring
 
 import (
 	"fmt"
+	"runtime"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var (
+	dxgiSystemDLL            = windows.NewLazySystemDLL("dxgi.dll")
+	procCreateDXGIFactory1   = dxgiSystemDLL.NewProc("CreateDXGIFactory1")
+	gdi32SystemDLL           = windows.NewLazySystemDLL("gdi32.dll")
+	procD3DKMTOpenAdapter    = gdi32SystemDLL.NewProc("D3DKMTOpenAdapterFromLuid")
+	procD3DKMTQueryAdapter   = gdi32SystemDLL.NewProc("D3DKMTQueryAdapterInfo")
+	procD3DKMTCloseAdapter   = gdi32SystemDLL.NewProc("D3DKMTCloseAdapter")
 )
 
 // GPUInfo 存储获取到的 DXGI 图形适配器详细信息。
@@ -184,14 +196,7 @@ func (a *idxgiAdapter1) Release() uint32 {
 
 // GetGPUs 枚举并获取系统中所有 DXGI 图形适配器信息。
 func GetGPUs() ([]GPUInfo, error) {
-	dxgiDLL, err := syscall.LoadDLL("dxgi.dll")
-	if err != nil {
-		return nil, fmt.Errorf("load dxgi.dll failed: %w", err)
-	}
-	defer dxgiDLL.Release()
-
-	procCreateDXGIFactory1, err := dxgiDLL.FindProc("CreateDXGIFactory1")
-	if err != nil {
+	if err := procCreateDXGIFactory1.Find(); err != nil {
 		return nil, fmt.Errorf("find CreateDXGIFactory1 failed: %w", err)
 	}
 
@@ -202,7 +207,7 @@ func GetGPUs() ([]GPUInfo, error) {
 		uintptr(unsafe.Pointer(&factory)),
 	)
 
-	if ret != sOK {
+	if uint32(ret) != uint32(sOK) {
 		if factory != nil {
 			factory.Release()
 		}
@@ -220,11 +225,11 @@ func GetGPUs() ([]GPUInfo, error) {
 		var adapter *idxgiAdapter1
 
 		hr := factory.EnumAdapters1(adapterIndex, &adapter)
-		if hr == dxgiErrorNotFound {
+		if uint32(hr) == uint32(dxgiErrorNotFound) {
 			break
 		}
 
-		if hr != sOK {
+		if uint32(hr) != uint32(sOK) {
 			if adapter != nil {
 				adapter.Release()
 			}
@@ -247,7 +252,7 @@ func GetGPUs() ([]GPUInfo, error) {
 
 		adapter.Release()
 
-		if hr != sOK {
+		if uint32(hr) != uint32(sOK) {
 			return gpus, fmt.Errorf(
 				"GetDesc1 failed at index %d with HRESULT: 0x%08X",
 				adapterIndex,
@@ -276,6 +281,68 @@ func GetGPUs() ([]GPUInfo, error) {
 	return gpus, nil
 }
 
+const (
+	kmtQaiTypeAdapterType       = 15
+	d3dkmtIndirectDisplayDevice = uint32(1 << 6)
+)
+
+type d3dkmtOpenAdapterFromLuid struct {
+	AdapterLuid luid
+	Adapter     uint32
+}
+
+type d3dkmtQueryAdapterInfo struct {
+	Adapter               uint32
+	Type                  uint32
+	PrivateDriverData     unsafe.Pointer
+	PrivateDriverDataSize uint32
+}
+
+type d3dkmtCloseAdapter struct {
+	Adapter uint32
+}
+
+// isIndirectDisplayAdapter queries Windows WDDM adapter type via gdi32 to skip
+// virtual/indirect display adapters (e.g. Parsec VDD, Hyper-V Video, IDD).
+func isIndirectDisplayAdapter(adapterLuid luid) bool {
+	if err := procD3DKMTOpenAdapter.Find(); err != nil {
+		return false
+	}
+	if err := procD3DKMTQueryAdapter.Find(); err != nil {
+		return false
+	}
+	if err := procD3DKMTCloseAdapter.Find(); err != nil {
+		return false
+	}
+
+	openArgs := d3dkmtOpenAdapterFromLuid{AdapterLuid: adapterLuid}
+	ret, _, _ := syscall.SyscallN(procD3DKMTOpenAdapter.Addr(), uintptr(unsafe.Pointer(&openArgs)))
+	runtime.KeepAlive(&openArgs)
+	if uint32(ret) != 0 || openArgs.Adapter == 0 {
+		return false
+	}
+	defer func() {
+		closeArgs := d3dkmtCloseAdapter{Adapter: openArgs.Adapter}
+		_, _, _ = syscall.SyscallN(procD3DKMTCloseAdapter.Addr(), uintptr(unsafe.Pointer(&closeArgs)))
+		runtime.KeepAlive(&closeArgs)
+	}()
+
+	var adapterType uint32
+	queryArgs := d3dkmtQueryAdapterInfo{
+		Adapter:               openArgs.Adapter,
+		Type:                  kmtQaiTypeAdapterType,
+		PrivateDriverData:     unsafe.Pointer(&adapterType),
+		PrivateDriverDataSize: uint32(unsafe.Sizeof(adapterType)),
+	}
+	ret, _, _ = syscall.SyscallN(procD3DKMTQueryAdapter.Addr(), uintptr(unsafe.Pointer(&queryArgs)))
+	runtime.KeepAlive(&adapterType)
+	runtime.KeepAlive(&queryArgs)
+	if uint32(ret) != 0 {
+		return false
+	}
+	return (adapterType & d3dkmtIndirectDisplayDevice) != 0
+}
+
 func GpuName() string {
 	gpus, err := GetGPUs()
 	if err != nil {
@@ -291,6 +358,9 @@ func GpuName() string {
 
 	for _, gpu := range gpus {
 		if (gpu.Flags & (1 << 1)) != 0 { // DXGI_ADAPTER_FLAG_SOFTWARE
+			continue
+		}
+		if isIndirectDisplayAdapter(luid{LowPart: gpu.LUIDLowPart, HighPart: gpu.LUIDHighPart}) {
 			continue
 		}
 

@@ -1,6 +1,7 @@
 package coreadapter
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -41,7 +42,10 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 			return
 		}
 		setTCPNoDelay(hopTCP)
-		front.track(hopTCP)
+		if !front.track(hopTCP) {
+			_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
 		defer front.drop(hopTCP)
 		defer hopTCP.Close()
 		_ = hopTCP.SetDeadline(time.Now().Add(3 * time.Second))
@@ -64,17 +68,29 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 		return
 	}
 	clientWrap := packetConnCloser{clientPC}
-	front.track(clientWrap)
+	if !front.track(clientWrap) {
+		wan.Close()
+		_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		return
+	}
 	defer front.drop(clientWrap)
 	defer clientPC.Close()
 	for _, pc := range wan.conns() {
 		wrap := packetConnCloser{pc}
-		front.track(wrap)
+		if !front.track(wrap) {
+			wan.Close()
+			_, _ = client.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
 		defer front.drop(wrap)
 	}
 	defer wan.Close()
 	if relay != nil {
 		relay = rewriteUDPBind(relay, hopTCP)
+		if ua, ok := relay.(*net.UDPAddr); ok && ua != nil && ua.IP != nil && ua.IP.IsLoopback() && ua.Port > 0 {
+			registerInternalLoopbackPort(ua.Port)
+			defer unregisterInternalLoopbackPort(ua.Port)
+		}
 	}
 	reply, err := socks5UDPBindReply(clientPC.LocalAddr())
 	if err != nil {
@@ -92,6 +108,7 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 	untrackUDP := policy.sess.Track(spec.ID, udpExitAbortCloser{
 		stopFn:   stopFn,
 		client:   client,
+		hopTCP:   hopTCP,
 		clientPC: clientPC,
 		wan:      wan,
 	})
@@ -100,11 +117,20 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 		defer stopFn()
 		_, _ = io.Copy(io.Discard, client)
 	}()
-	pkts := make(chan policyUDPPkt, 16)
+	if hopTCP != nil {
+		go func() {
+			defer stopFn()
+			_, _ = io.Copy(io.Discard, hopTCP)
+		}()
+	}
+	pkts := make(chan policyUDPPkt, 64)
 	go readPolicyUDP(clientPC, false, pkts, stop)
 	for _, pc := range wan.conns() {
 		go readPolicyUDP(pc, true, pkts, stop)
 	}
+	controlIP := udpClientControlIP(client)
+	allowedPeerIPs := make(map[string]struct{}, 16)
+	dnsCache := make(map[string]cachedUDPAddr, 16)
 	var clientAddr net.Addr
 	for {
 		select {
@@ -114,28 +140,45 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 			if !ok {
 				return
 			}
+			data := pkt.data
 			if pkt.wan {
-				if relay != nil && addrEqual(pkt.from, relay) {
-					if clientAddr == nil {
+				if relay != nil {
+					if !addrEqual(pkt.from, relay) || clientAddr == nil {
+						putUDPBuf(pkt.pooled)
 						continue
 					}
-					if _, payload, err := parseSocksUDP(pkt.data); err == nil {
-						if !accountPolicyUDP(policy, spec.ID, len(payload), stop) {
-							return
-						}
+					_, payload, err := parseSocksUDP(data)
+					if err != nil {
+						putUDPBuf(pkt.pooled)
+						continue
 					}
-					if _, err := clientPC.WriteTo(pkt.data, clientAddr); err != nil {
+					if !accountPolicyUDP(policy, spec.ID, len(payload), stop) {
+						putUDPBuf(pkt.pooled)
+						return
+					}
+					_, err = clientPC.WriteTo(data, clientAddr)
+					putUDPBuf(pkt.pooled)
+					if err != nil {
 						return
 					}
 					continue
 				}
 				if clientAddr == nil {
+					putUDPBuf(pkt.pooled)
 					continue
 				}
-				if !accountPolicyUDP(policy, spec.ID, len(pkt.data), stop) {
+				// Drop unsolicited WAN packets from peers this session never sent to,
+				// preventing remote scanners from draining user quota or injecting UDP.
+				if fromIP := addrIPString(pkt.from); fromIP == "" || !udpPeerAllowed(allowedPeerIPs, fromIP) {
+					putUDPBuf(pkt.pooled)
+					continue
+				}
+				if !accountPolicyUDP(policy, spec.ID, len(data), stop) {
+					putUDPBuf(pkt.pooled)
 					return
 				}
-				wrapped, err := encodeSocksUDP(pkt.from.String(), pkt.data)
+				wrapped, err := encodeSocksUDP(pkt.from.String(), data)
+				putUDPBuf(pkt.pooled)
 				if err != nil {
 					continue
 				}
@@ -144,43 +187,173 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 				}
 				continue
 			}
-			dest, payload, err := parseSocksUDP(pkt.data)
-			if err != nil {
+			// Only accept UDP packets from the same IP as the SOCKS5 TCP control socket.
+			if controlIP != "" {
+				if fromIP := addrIPString(pkt.from); fromIP == "" || fromIP != controlIP {
+					putUDPBuf(pkt.pooled)
+					continue
+				}
+			}
+			dest, payload, err := parseSocksUDP(data)
+			if err != nil || isBlockedDestAddr(dest) {
+				putUDPBuf(pkt.pooled)
 				continue
 			}
 			clientAddr = pkt.from
 			if !accountPolicyUDP(policy, spec.ID, len(payload), stop) {
+				putUDPBuf(pkt.pooled)
 				return
 			}
 			if relay != nil {
-				if _, err := wan.WriteTo(pkt.data, relay); err != nil {
+				_, err := wan.WriteTo(data, relay)
+				putUDPBuf(pkt.pooled)
+				if err != nil {
 					return
 				}
 				continue
 			}
-			raddr, err := resolveUDPAddrWithStack(dest, policy.currentDialStack())
+			raddr, err := resolveUDPAddrCached(dnsCache, dest, policy.currentDialStack(), stop)
 			if err != nil {
+				putUDPBuf(pkt.pooled)
 				continue
 			}
-			if _, err := wan.WriteTo(payload, raddr); err != nil {
-				continue
+			if raddr != nil && raddr.IP != nil {
+				rememberUDPPeer(allowedPeerIPs, normalizeClientIP(raddr.IP.String()))
 			}
+			_, _ = wan.WriteTo(payload, raddr)
+			putUDPBuf(pkt.pooled)
 		}
 	}
 }
 
 type policyUDPPkt struct {
-	from net.Addr
-	data []byte
-	wan  bool
+	from   net.Addr
+	data   []byte
+	pooled *[]byte
+	wan    bool
+}
+
+type cachedUDPAddr struct {
+	addr      *net.UDPAddr
+	stack     string
+	expiresAt time.Time
+}
+
+const (
+	udpPeerCap    = 512
+	udpDNSCacheCap = 256
+	udpDNSCacheTTL = 30 * time.Second
+)
+
+var udpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
+func getUDPBuf() *[]byte {
+	return udpBufPool.Get().(*[]byte)
+}
+
+func putUDPBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) < 64*1024 {
+		return
+	}
+	*bp = (*bp)[:cap(*bp)]
+	udpBufPool.Put(bp)
+}
+
+func addrIPString(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	if ua, ok := addr.(*net.UDPAddr); ok && ua != nil {
+		return normalizeClientIP(ua.IP.String())
+	}
+	if ta, ok := addr.(*net.TCPAddr); ok && ta != nil {
+		return normalizeClientIP(ta.IP.String())
+	}
+	return normalizeClientIP(addr.String())
+}
+
+func udpClientControlIP(client net.Conn) string {
+	if client == nil || client.RemoteAddr() == nil {
+		return ""
+	}
+	return addrIPString(client.RemoteAddr())
+}
+
+func rememberUDPPeer(peers map[string]struct{}, ip string) {
+	if ip == "" {
+		return
+	}
+	if _, ok := peers[ip]; ok {
+		return
+	}
+	if len(peers) >= udpPeerCap {
+		for k := range peers {
+			delete(peers, k)
+			break
+		}
+	}
+	peers[ip] = struct{}{}
+}
+
+func udpPeerAllowed(peers map[string]struct{}, ip string) bool {
+	if ip == "" {
+		return false
+	}
+	_, ok := peers[ip]
+	return ok
+}
+
+func resolveUDPAddrCached(cache map[string]cachedUDPAddr, dest, stack string, stop <-chan struct{}) (*net.UDPAddr, error) {
+	now := time.Now()
+	if entry, ok := cache[dest]; ok && entry.stack == stack && now.Before(entry.expiresAt) {
+		if entry.addr != nil && (isBlockedIMDSIP(entry.addr.IP) || isAgentInternalLoopback(entry.addr.IP, entry.addr.Port)) {
+			delete(cache, dest)
+			return nil, fmt.Errorf("blocked udp destination")
+		}
+		return entry.addr, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	raddr, err := resolveUDPAddrWithStackContext(ctx, dest, stack)
+	if err != nil {
+		return nil, err
+	}
+	if len(cache) >= udpDNSCacheCap {
+		for k, v := range cache {
+			if !now.Before(v.expiresAt) || len(cache) >= udpDNSCacheCap {
+				delete(cache, k)
+				if len(cache) < udpDNSCacheCap {
+					break
+				}
+			}
+		}
+	}
+	cache[dest] = cachedUDPAddr{addr: raddr, stack: stack, expiresAt: now.Add(udpDNSCacheTTL)}
+	return raddr, nil
 }
 
 func readPolicyUDP(pc net.PacketConn, wan bool, out chan<- policyUDPPkt, stop <-chan struct{}) {
-	buf := make([]byte, 64*1024)
 	for {
+		bp := getUDPBuf()
+		buf := *bp
 		_ = pc.SetReadDeadline(time.Now().Add(2 * time.Second))
 		n, from, err := pc.ReadFrom(buf)
 		if err != nil {
+			putUDPBuf(bp)
 			select {
 			case <-stop:
 				return
@@ -193,15 +366,18 @@ func readPolicyUDP(pc net.PacketConn, wan bool, out chan<- policyUDPPkt, stop <-
 		}
 		select {
 		case <-stop:
+			putUDPBuf(bp)
 			return
 		default:
 		}
 		if n == 0 {
+			putUDPBuf(bp)
 			continue
 		}
-		pkt := policyUDPPkt{from: from, data: append([]byte(nil), buf[:n]...), wan: wan}
+		pkt := policyUDPPkt{from: from, data: buf[:n], pooled: bp, wan: wan}
 		select {
 		case <-stop:
+			putUDPBuf(bp)
 			return
 		case out <- pkt:
 		}
@@ -411,40 +587,8 @@ func setTCPNoDelay(conn net.Conn) {
 }
 
 func socks5ClientUDPAssociate(conn net.Conn, user, pass string) (net.Addr, error) {
-	setTCPNoDelay(conn)
-	if user != "" {
-		if _, err := conn.Write([]byte{0x05, 0x02, 0x00, 0x02}); err != nil {
-			return nil, err
-		}
-	} else if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+	if err := socks5ClientHandshake(conn, user, pass); err != nil {
 		return nil, err
-	}
-	method := make([]byte, 2)
-	if _, err := io.ReadFull(conn, method); err != nil {
-		return nil, err
-	}
-	if method[0] != 0x05 {
-		return nil, fmt.Errorf("socks ver")
-	}
-	switch method[1] {
-	case 0x00:
-	case 0x02:
-		req := []byte{0x01, byte(len(user))}
-		req = append(req, user...)
-		req = append(req, byte(len(pass)))
-		req = append(req, pass...)
-		if _, err := conn.Write(req); err != nil {
-			return nil, err
-		}
-		auth := make([]byte, 2)
-		if _, err := io.ReadFull(conn, auth); err != nil {
-			return nil, err
-		}
-		if auth[1] != 0 {
-			return nil, fmt.Errorf("socks auth")
-		}
-	default:
-		return nil, fmt.Errorf("socks method")
 	}
 	req, err := socks5CommandRequest(0x03, "0.0.0.0:0")
 	if err != nil {
@@ -556,6 +700,7 @@ var _ net.Conn = packetConnCloser{}
 type udpExitAbortCloser struct {
 	stopFn   func()
 	client   net.Conn
+	hopTCP   net.Conn
 	clientPC net.PacketConn
 	wan      *wanUDP
 }
@@ -566,6 +711,9 @@ func (c udpExitAbortCloser) Close() error {
 	}
 	if c.client != nil {
 		_ = c.client.Close()
+	}
+	if c.hopTCP != nil {
+		_ = c.hopTCP.Close()
 	}
 	if c.clientPC != nil {
 		_ = c.clientPC.Close()

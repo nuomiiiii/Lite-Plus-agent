@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -410,7 +411,10 @@ func runMCPTransferUpload(ctx context.Context, taskID string, params v2.MCPTrans
 			_ = tempFile.Close()
 		}
 		if cleanup {
-			_ = os.Remove(tempPath)
+			if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) && runtime.GOOS == "windows" {
+				_ = os.Chmod(tempPath, 0o600)
+				_ = os.Remove(tempPath)
+			}
 		}
 	}()
 
@@ -428,7 +432,8 @@ func runMCPTransferUpload(ctx context.Context, taskID string, params v2.MCPTrans
 	if err := tempFile.Sync(); err != nil {
 		return err
 	}
-	if hasExisting {
+	deferReadOnlyPerm := hasExisting && runtime.GOOS == "windows" && existingMode&0o200 == 0
+	if hasExisting && !deferReadOnlyPerm {
 		_ = tempFile.Chmod(existingMode)
 	}
 	if err := tempFile.Close(); err != nil {
@@ -456,6 +461,9 @@ func runMCPTransferUpload(ctx context.Context, taskID string, params v2.MCPTrans
 		return &mcpTransferNonRetryableError{Message: err.Error()}
 	}
 	cleanup = false
+	if deferReadOnlyPerm {
+		_ = os.Chmod(target, existingMode)
+	}
 
 	if afterUploadStageHook != nil {
 		afterUploadStageHook(transferID)

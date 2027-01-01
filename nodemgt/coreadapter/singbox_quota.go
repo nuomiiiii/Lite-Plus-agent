@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/bufio"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -24,39 +25,58 @@ func newQuotaTracker(policy *policyEngine) *quotaTracker {
 	return &quotaTracker{policy: policy}
 }
 
+func (t *quotaTracker) bindCloseTracking(userID string, raw any, closer io.Closer, state *quotaCloseState) {
+	for cur := raw; cur != nil; {
+		if tracked, ok := cur.(interface{ addCloseHook(func()) bool }); ok && tracked.addCloseHook(state.signalStop) {
+			return
+		}
+		up, ok := cur.(common.WithUpstream)
+		if !ok {
+			break
+		}
+		next := up.Upstream()
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	untrackCore := t.policy.trackCoreConn(userID, closer)
+	untrackSess := t.policy.sess.Track(userID, closer)
+	state.setUntrack(func() {
+		untrackCore()
+		untrackSess()
+	})
+}
+
 func (t *quotaTracker) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
+	if _, denied := conn.(deniedConn); denied {
+		return conn
+	}
 	userID := t.meterUser(metadata)
 	if userID == "" || conn == nil {
 		return conn
 	}
 	stop := make(chan struct{})
-	wc := &quotaCloseConn{stop: stop}
+	wc := &quotaCloseConn{quotaCloseState: quotaCloseState{stop: stop}}
 	count := quotaCount(t.policy, userID, wc, stop)
 	wc.Conn = bufio.NewCounterConn(conn, []N.CountFunc{count}, []N.CountFunc{count})
-	untrackCore := t.policy.trackCoreConn(userID, wc)
-	untrackSess := t.policy.sess.Track(userID, wc)
-	wc.untrack = func() {
-		untrackCore()
-		untrackSess()
-	}
+	t.bindCloseTracking(userID, conn, wc, &wc.quotaCloseState)
 	return wc
 }
 
 func (t *quotaTracker) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
+	if _, denied := conn.(deniedPacketConn); denied {
+		return conn
+	}
 	userID := t.meterUser(metadata)
 	if userID == "" || conn == nil {
 		return conn
 	}
 	stop := make(chan struct{})
-	wc := &quotaClosePacketConn{stop: stop}
+	wc := &quotaClosePacketConn{quotaCloseState: quotaCloseState{stop: stop}}
 	count := quotaCount(t.policy, userID, wc, stop)
 	wc.PacketConn = bufio.NewCounterPacketConn(conn, []N.CountFunc{count}, []N.CountFunc{count})
-	untrackCore := t.policy.trackCoreConn(userID, wc)
-	untrackSess := t.policy.sess.Track(userID, wc)
-	wc.untrack = func() {
-		untrackCore()
-		untrackSess()
-	}
+	t.bindCloseTracking(userID, conn, wc, &wc.quotaCloseState)
 	return wc
 }
 
@@ -68,7 +88,7 @@ func (t *quotaTracker) meterUser(metadata adapter.InboundContext) string {
 	if t.policy == nil || !t.policy.meterCoreTag(metadata.Inbound) {
 		return ""
 	}
-	return t.policy.knownUserID(metadata.User)
+	return t.policy.knownUserIDForInbound(metadata.Inbound, metadata.User)
 }
 
 func quotaCount(policy *policyEngine, userID string, closer io.Closer, stop <-chan struct{}) N.CountFunc {
@@ -90,25 +110,54 @@ func quotaCount(policy *policyEngine, userID string, closer io.Closer, stop <-ch
 	}
 }
 
-type quotaCloseConn struct {
-	net.Conn
+type quotaCloseState struct {
 	stop     chan struct{}
 	stopOnce sync.Once
+	mu       sync.Mutex
+	closed   bool
 	untrack  func()
-	once     sync.Once
+}
+
+func (s *quotaCloseState) signalStop() {
+	s.stopOnce.Do(func() {
+		if s.stop != nil {
+			close(s.stop)
+		}
+	})
+}
+
+func (s *quotaCloseState) setUntrack(fn func()) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		if fn != nil {
+			fn()
+		}
+		return
+	}
+	s.untrack = fn
+	s.mu.Unlock()
+}
+
+func (s *quotaCloseState) closeState() {
+	s.signalStop()
+	s.mu.Lock()
+	s.closed = true
+	untrack := s.untrack
+	s.untrack = nil
+	s.mu.Unlock()
+	if untrack != nil {
+		untrack()
+	}
+}
+
+type quotaCloseConn struct {
+	net.Conn
+	quotaCloseState
 }
 
 func (c *quotaCloseConn) Close() error {
-	c.stopOnce.Do(func() {
-		if c.stop != nil {
-			close(c.stop)
-		}
-	})
-	c.once.Do(func() {
-		if c.untrack != nil {
-			c.untrack()
-		}
-	})
+	c.closeState()
 	return c.Conn.Close()
 }
 
@@ -135,23 +184,11 @@ func (c *quotaCloseConn) UnwrapWriter() (io.Writer, []N.CountFunc) {
 
 type quotaClosePacketConn struct {
 	N.PacketConn
-	stop     chan struct{}
-	stopOnce sync.Once
-	untrack  func()
-	once     sync.Once
+	quotaCloseState
 }
 
 func (c *quotaClosePacketConn) Close() error {
-	c.stopOnce.Do(func() {
-		if c.stop != nil {
-			close(c.stop)
-		}
-	})
-	c.once.Do(func() {
-		if c.untrack != nil {
-			c.untrack()
-		}
-	})
+	c.closeState()
 	return c.PacketConn.Close()
 }
 

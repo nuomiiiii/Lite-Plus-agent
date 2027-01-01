@@ -19,7 +19,7 @@ The important design split is:
 | `release.yml` | Published GitHub release | Release binary assets | Skips prereleases |
 | `release-docker.yml` | Published GitHub release, manual dispatch | Stable Docker image tags | Skips prerelease release events |
 | `generate-release-notes.yml` | Published GitHub release, manual dispatch | Generated release notes | Skips prerelease release events |
-| `follow-lite-agent.yml` | Hourly schedule, manual dispatch | Merge a new Lite-agent stable tag, bump `lite_plus_agent` by one patch, publish Plus-agent | Ignores Snapshot / prerelease / draft |
+| `follow-lite-agent.yml` | Manual dispatch only | Merge a new Lite-agent stable tag, bump `lite_plus_agent` by one patch, publish Plus-agent | Ignores Snapshot / prerelease / draft |
 
 ## Common Build Conventions
 
@@ -153,10 +153,9 @@ Container-based updates and binary self-updates are different mechanisms:
   container filesystem. That does not update the Docker image. If the container
   is recreated, the image contents win again.
 - The Dockerfile creates `/.lite-plus-agent-container` and keeps
-  `/.lite-agent-container` and `/.komari-agent-container` for agents upgraded
-  from Lite-agent or komari-agent. Snapshot-aware auto-update uses that marker
-  to skip binary self-update in containers and leave updates to image refresh
-  tooling.
+  `/.lite-agent-container` for agents upgraded from Lite-agent. Auto-update uses
+  that marker to skip binary self-update in containers and leave updates to
+  image refresh tooling.
 
 For Docker prerelease users, prefer `:snapshot` plus a container image updater.
 For non-container prerelease users, snapshot-aware binary self-update follows
@@ -237,11 +236,11 @@ do not trigger normal stable-release note generation.
 Stable auto-update behavior:
 
 - The agent calls `update.CheckAndUpdate()` when auto-update is enabled.
-- Stable updates list GitHub releases, skip drafts and prereleases, and stream
-  the matching asset to a temporary file beside the running binary before
-  renaming it into place. Do not pull the asset into memory with
-  `go-github-selfupdate`.
-- Therefore stable agents with auto-update enabled should not update to
+- `CheckAndUpdate()` queries the GitHub Releases API directly and selects the
+  newest non-draft, non-prerelease version via `selectLatestStableRelease()`,
+  then verifies the platform asset's SHA-256 checksum before streaming it to a
+  temporary file beside the running binary and replacing it atomically.
+- Therefore stable agents with auto-update enabled do not update to
   `Snapshot-*` prereleases.
 
 Snapshot auto-update behavior:
@@ -253,8 +252,7 @@ Snapshot auto-update behavior:
   asset name.
 - Snapshot agents update only to another snapshot prerelease.
 - Snapshot agents running in Docker skip binary self-update when
-  `/.lite-plus-agent-container`, `/.lite-agent-container`, or
-  `/.komari-agent-container` exists.
+  `/.lite-plus-agent-container` or `/.lite-agent-container` exists.
 
 The Docker image tag is not used as the binary version source. The Docker tag is
 always `snapshot` by design. Snapshot binary update decisions use the embedded
@@ -278,8 +276,7 @@ ship Plus-agent with the last segment increased by one (`0.0.0.1` → `0.0.0.2`)
 
 Trigger:
 
-- Hourly cron on `main`.
-- Manual `workflow_dispatch`, optionally with `lite_agent_tag`.
+- Manual `workflow_dispatch` only, optionally with `lite_agent_tag`.
 
 It does not follow Snapshot, prerelease, or draft releases. If
 `plus-baseline.json` `lite_agent` already equals that tag, it exits. Version,

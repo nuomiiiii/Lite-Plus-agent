@@ -13,7 +13,10 @@ import (
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 )
 
-var opMu sync.Mutex
+var (
+	opMu         sync.Mutex
+	pkgInstallMu sync.Mutex
+)
 
 const stateFileName = "firewall-state.json"
 
@@ -26,6 +29,12 @@ type backend interface {
 	dumpHost() ([]byte, error)
 	restore([]byte) error
 	resetOwned() error
+}
+
+type commitBackend interface {
+	snapshotCommit() ([]byte, bool)
+	commitApplied(intent v2.FirewallIntent, holes []v2.FirewallHole) error
+	restoreCommit(raw []byte, existed bool)
 }
 
 func Snapshot() v2.FirewallResultParams {
@@ -74,7 +83,8 @@ func Apply(intent v2.FirewallIntent, holes []v2.FirewallHole) v2.FirewallResultP
 	prev, _ := eng.dump()
 	ping4, ping6 := captureAux()
 	needSSH := keepPort(intent.SshPort) != ""
-	var sshSnap []sshFileSnap
+	sshChanged := false
+	var sshSnap sshConfigSnap
 	if needSSH {
 		sshSnap = snapshotSSHConfigs()
 	}
@@ -85,8 +95,12 @@ func Apply(intent v2.FirewallIntent, holes []v2.FirewallHole) v2.FirewallResultP
 		return result
 	}
 	if needSSH {
-		if err := syncSSHListenPort(intent.SshPort); err != nil {
-			restoreSSHConfigs(sshSnap)
+		var err error
+		sshChanged, err = syncSSHListenPort(intent.SshPort)
+		if err != nil {
+			if sshChanged {
+				restoreSSHConfigs(sshSnap)
+			}
 			rollbackApply(prev, ping4, ping6)
 			result.Status = v2.FirewallStatusError
 			result.Error = err.Error()
@@ -94,7 +108,7 @@ func Apply(intent v2.FirewallIntent, holes []v2.FirewallHole) v2.FirewallResultP
 		}
 	}
 	if !watchdogOK() {
-		if needSSH {
+		if sshChanged {
 			restoreSSHConfigs(sshSnap)
 		}
 		rollbackApply(prev, ping4, ping6)
@@ -102,11 +116,30 @@ func Apply(intent v2.FirewallIntent, holes []v2.FirewallHole) v2.FirewallResultP
 		result.Error = "agent lost the control plane after apply; previous rules restored"
 		return result
 	}
+	cb, hasCommit := eng.(commitBackend)
+	var commitSnap []byte
+	var commitExisted bool
+	if hasCommit {
+		commitSnap, commitExisted = cb.snapshotCommit()
+		if err := cb.commitApplied(intent, holes); err != nil {
+			cb.restoreCommit(commitSnap, commitExisted)
+			if sshChanged {
+				restoreSSHConfigs(sshSnap)
+			}
+			rollbackApply(prev, ping4, ping6)
+			result.Status = v2.FirewallStatusError
+			result.Error = err.Error()
+			return result
+		}
+	}
 	if port := sshPortOf(intent); port != "" {
 		intent.SshPort = port
 	}
 	if err := persistApplied(intent, holes, eng.name()); err != nil {
-		if needSSH {
+		if hasCommit {
+			cb.restoreCommit(commitSnap, commitExisted)
+		}
+		if sshChanged {
 			restoreSSHConfigs(sshSnap)
 		}
 		rollbackApply(prev, ping4, ping6)
@@ -159,16 +192,20 @@ func Adopt(keys []string) v2.FirewallResultParams {
 	return live
 }
 
-func defaultDenyConflict(snapshot v2.FirewallResultParams) bool {
-	if snapshot.Backend == v2.FirewallBackendUFW || snapshot.Backend == v2.FirewallBackendFirewalld {
+func defaultDenyBlocked(backend string, outer []string) bool {
+	if backend == v2.FirewallBackendUFW || backend == v2.FirewallBackendFirewalld {
 		return false
 	}
-	for _, name := range snapshot.OuterManagers {
+	for _, name := range outer {
 		if name == v2.FirewallBackendUFW || name == v2.FirewallBackendFirewalld {
 			return true
 		}
 	}
 	return false
+}
+
+func defaultDenyConflict(snapshot v2.FirewallResultParams) bool {
+	return defaultDenyBlocked(snapshot.Backend, snapshot.OuterManagers)
 }
 
 func withStacks(result v2.FirewallResultParams) v2.FirewallResultParams {
@@ -246,7 +283,15 @@ func enabledRules(intent v2.FirewallIntent) []v2.FirewallRule {
 	})
 	out := make([]v2.FirewallRule, 0, len(rules))
 	for _, rule := range rules {
-		if rule.Enabled && ruleSafe(rule) {
+		if !rule.Enabled {
+			continue
+		}
+		rule.Action = strings.ToLower(strings.TrimSpace(rule.Action))
+		rule.Protocol = strings.ToLower(strings.TrimSpace(rule.Protocol))
+		rule.Stack = strings.ToLower(strings.TrimSpace(rule.Stack))
+		rule.Port = strings.TrimSpace(rule.Port)
+		rule.Source = strings.TrimSpace(rule.Source)
+		if ruleSafe(rule) {
 			out = append(out, rule)
 		}
 	}
@@ -310,8 +355,25 @@ func restorePersistedLocked() error {
 		state.Intent.SshPort = port
 	}
 	holes := liveHoles(state.Intent, mergeHoles(state.ListenHoles, holesFromIntent(state.Intent)))
+	prev, _ := eng.dump()
+	ping4, ping6 := captureAux()
 	if err := eng.apply(state.Intent, holes); err != nil {
+		if len(prev) > 0 {
+			_ = eng.restore(prev)
+		}
+		restoreAux(ping4, ping6)
 		return err
+	}
+	if cb, ok := eng.(commitBackend); ok {
+		commitSnap, commitExisted := cb.snapshotCommit()
+		if err := cb.commitApplied(state.Intent, holes); err != nil {
+			cb.restoreCommit(commitSnap, commitExisted)
+			if len(prev) > 0 {
+				_ = eng.restore(prev)
+			}
+			restoreAux(ping4, ping6)
+			return err
+		}
 	}
 	_ = persistApplied(state.Intent, holes, eng.name())
 	if err := persistBootLocked(eng, state.Intent, holes); err != nil {
@@ -351,12 +413,20 @@ func allowCoversHole(intent v2.FirewallIntent, hole v2.FirewallHole) bool {
 	return false
 }
 
+func canonicalHole(hole v2.FirewallHole) v2.FirewallHole {
+	hole.Protocol = strings.ToLower(strings.TrimSpace(hole.Protocol))
+	hole.Stack = strings.ToLower(strings.TrimSpace(hole.Stack))
+	hole.Port = strings.TrimSpace(hole.Port)
+	return hole
+}
+
 func liveHoles(intent v2.FirewallIntent, holes []v2.FirewallHole) []v2.FirewallHole {
 	if len(holes) == 0 {
 		return nil
 	}
 	out := make([]v2.FirewallHole, 0, len(holes))
 	for _, hole := range holes {
+		hole = canonicalHole(hole)
 		if !holeSafe(hole) || allowCoversHole(intent, hole) {
 			continue
 		}
@@ -373,6 +443,7 @@ func mergeHoles(groups ...[]v2.FirewallHole) []v2.FirewallHole {
 	out := make([]v2.FirewallHole, 0)
 	for _, group := range groups {
 		for _, hole := range group {
+			hole = canonicalHole(hole)
 			if !holeSafe(hole) {
 				continue
 			}

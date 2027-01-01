@@ -2,7 +2,7 @@
 
 Lite-Plus 的跨平台节点监控与节点管理 Agent。本仓库版本在基础监控之外，支持安全远程终端、文件管理、远程命令、Cloudflare Access、在线配置下发、配置结果回执，以及双核节点管理。
 
-当前稳定版本：`0.2.2.3`
+当前稳定版本：`0.2.4.0`
 
 使用 MCP 代理功能，Lite需升级至 2.3.3 或更高版本。
 
@@ -21,34 +21,7 @@ bash <(curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main
   --enable-remote-control=false
 ```
 
-安装脚本支持 Linux、macOS 和 FreeBSD，并可通过 `--install-dir`、`--install-service-name`、`--install-ghproxy`、`--install-version` 调整安装过程。需要开启远程控制时，把 `--enable-remote-control=false` 换成 `--enable-remote-control`。
-
-### 从 komari-agent 迁移
-
-机器上如果已经在跑上游 `komari-agent`，不要用 Lite-Plus 后台新节点的部署命令（那会换新 Token）。在原机器上执行迁移脚本：它会自行完成夺舍，装成 Lite-Plus-agent，确认新服务起来后再卸掉 `komari-agent`。已安装的 Lite-agent 用 Plus 后台部署指令升级后，会迁到 `lite-plus-agent` 服务名和 Lite-Plus 安装目录。
-
-主控地址没变：
-
-```bash
-curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main/migrate.sh | sudo bash
-```
-
-主控换了新地址：
-
-```bash
-curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main/migrate.sh | sudo bash -s -- \
-  --endpoint "https://lite.example.com"
-```
-
-Windows：
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/nuomiiiii/Lite-Plus-agent/main/migrate.ps1 -UseBasicParsing -OutFile 'migrate.ps1'; & .\migrate.ps1"
-```
-
-新地址同样追加 `--endpoint "https://lite.example.com"`。GitHub 访问困难时可加 `--install-ghproxy`。不要给迁移脚本传 `--token`，也不要改安装目录或服务名，否则不会按原节点接手，也不会卸掉上游 Agent。
-
-Docker 请用原来的 `-e` `-t` 重建 Lite-Plus-agent 容器，不要在容器里跑迁移脚本。
+安装脚本支持 Linux、macOS 和 FreeBSD，并可通过 `--install-dir`、`--install-service-name`、`--install-ghproxy`、`--install-version` 调整安装过程。需要开启远程控制时，把 `--enable-remote-control=false` 换成 `--enable-remote-control`。已安装的 Lite-agent 用 Plus 后台部署指令升级后，会迁到 `lite-plus-agent` 服务名和 Lite-Plus 安装目录。
 
 ### Docker
 
@@ -59,10 +32,10 @@ docker pull ghcr.io/nuomiiiii/lite-plus-agent:latest
 也可以拉取固定版本：
 
 ```bash
-docker pull ghcr.io/nuomiiiii/lite-plus-agent:0.2.2.3
+docker pull ghcr.io/nuomiiiii/lite-plus-agent:0.2.4.0
 ```
 
-容器的启动参数、宿主机目录挂载和节点 Token 请以 Lite 后台生成的部署命令为准。未禁用自动更新时，容器内的正式版会自行替换程序；也可以拉取新镜像并重建容器。
+容器的启动参数、宿主机目录挂载和节点 Token 请以 Lite 后台生成的部署命令为准。Docker 部署不会在容器内替换 Agent 二进制；升级时需拉取新镜像并重建容器。
 
 ### 二进制运行
 
@@ -76,7 +49,7 @@ chmod +x ./Lite-Plus-agent-linux-amd64
   --enable-remote-control=false
 ```
 
-未禁用自动更新的二进制安装会自动检查稳定版本，也可以通过 Lite 面板发起 Agent 更新。自动更新只替换程序文件，不会修改服务启动参数、容器参数或节点 Token。
+未禁用自动更新的二进制安装会自动检查并升级稳定版本。自动更新只替换程序文件，不会修改服务启动参数、容器参数或节点 Token。
 
 ## 主要能力
 
@@ -197,7 +170,7 @@ Agent 会向 Lite 回报当前实际生效的配置。保存配置后，状态�
 
 ## 自动更新
 
-本仓库构建的 Agent 默认从 `nuomiiiii/Lite-Plus-agent` 的 GitHub Releases 检查稳定版本，并只下载与当前系统和架构匹配的 `Lite-Plus-agent-*` 文件。已安装的 Lite-Plus-agent 不会再去 Lite-agent 或 komari-agent 仓查找更新。
+本仓库构建的 Agent 默认从 `nuomiiiii/Lite-Plus-agent` 的 GitHub Releases 检查稳定版本，并只下载与当前系统和架构匹配的 `Lite-Plus-agent-*` 文件。已安装的 Lite-Plus-agent 不会再去 Lite-agent 仓查找更新。
 
 以下任一方式可禁用自动更新：
 
@@ -223,6 +196,7 @@ Client ID 与 Client Secret 必须成对配置，可以选择命令行参数、�
 
 | 版本 | 主要内容 |
 | --- | --- |
+| `0.2.4.0` | 同步 Lite-agent 2.4.1.0（cgroup/ZFS/磁盘容量统计、IPv4/IPv6 双栈优化、Windows 端解码与路径安全加固、SHA256SUMS 与自更新校验）；内置 sing-box 升级至 v1.14.13，支持流量倍率；修复双栈 UDP 重复绑定、反向回连用户路由与热更新、MCP 分片上传回滚，并加固节点管理与防火墙安全边界。 |
 | `0.2.2.3` | 支持反向回连，落地主动连接公网入口，并可回报落地出口 IP。落地出网跟随节点的出站地址族。Xray DoH 按填写顺序解析，全部失败后使用系统 DNS。MCP 大文件改为分块上传和下载，可断点续传。 |
 | `0.2.2.2` | 同一入站可按用户分流；出站可测连通。指定核心未运行或找不到该出站时，会改测另一边还在跑的核心。配额同步不再冲掉已下发路由。sing-box 故障转移不断已有连接。修复 Xray Shadowsocks 2022 连接结束后进程不退出。自动更新改为边下边写盘，128MB/256MB 机器更新时不再因内存撑爆而反复重启。 |
 | `0.2.2.1` | 同一入站可按用户分流；出站可测连通。指定核心未运行或找不到该出站时，会改测另一边还在跑的核心。配额同步不再冲掉已下发路由。sing-box 故障转移不断已有连接。修复 Xray Shadowsocks 2022 连接结束后进程不退出。 |

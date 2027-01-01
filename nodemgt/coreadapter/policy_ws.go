@@ -1,36 +1,59 @@
 package coreadapter
 
 import (
+	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
+// wsMaxMessageBytes bounds a single WebSocket message frame to prevent
+// pre-authentication or malicious oversized-frame memory exhaustion.
+const wsMaxMessageBytes = 16 << 20
+
 type wsConn struct {
-	c    *websocket.Conn
-	rbuf []byte
+	c   *websocket.Conn
+	rmu sync.Mutex
+	wmu sync.Mutex
+	r   io.Reader
 }
 
 func newWSConn(c *websocket.Conn) *wsConn {
+	if c != nil {
+		c.SetReadLimit(wsMaxMessageBytes)
+	}
 	return &wsConn{c: c}
 }
 
 func (w *wsConn) Read(p []byte) (int, error) {
-	for len(w.rbuf) == 0 {
-		_, msg, err := w.c.ReadMessage()
-		if err != nil {
-			return 0, err
+	w.rmu.Lock()
+	defer w.rmu.Unlock()
+	for {
+		if w.r == nil {
+			_, r, err := w.c.NextReader()
+			if err != nil {
+				return 0, err
+			}
+			w.r = r
 		}
-		w.rbuf = msg
+		n, err := w.r.Read(p)
+		if err == io.EOF {
+			w.r = nil
+			if n > 0 {
+				return n, nil
+			}
+			continue
+		}
+		return n, err
 	}
-	n := copy(p, w.rbuf)
-	w.rbuf = w.rbuf[n:]
-	return n, nil
 }
 
 func (w *wsConn) Write(p []byte) (int, error) {
-	if err := w.c.WriteMessage(websocket.BinaryMessage, append([]byte(nil), p...)); err != nil {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	if err := w.c.WriteMessage(websocket.BinaryMessage, p); err != nil {
 		return 0, err
 	}
 	return len(p), nil

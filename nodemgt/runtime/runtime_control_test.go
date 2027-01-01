@@ -13,7 +13,6 @@ import (
 
 	"github.com/nuomiiiii/lite-agent/nodemgt/certstore"
 	"github.com/nuomiiiii/lite-agent/nodemgt/coreadapter"
-	"github.com/nuomiiiii/lite-agent/nodemgt/quota"
 	"golang.org/x/net/proxy"
 )
 
@@ -185,7 +184,6 @@ func newApplyRuntime(t *testing.T, cores ...coreadapter.Core) *Runtime {
 		cores:       cores,
 		denied:      map[string]struct{}{},
 		quotaDenied: map[string]struct{}{},
-		quota:       quota.New(),
 	}
 }
 
@@ -511,5 +509,143 @@ func TestHandleControlClearUserIPs(t *testing.T) {
 	}
 	if got["status"] != "applied" || got["operation_id"] != "clear-ip-op" {
 		t.Fatalf("controlResult = %#v", got)
+	}
+}
+
+func TestReconcileMasterUsedClearsInFlightOnResetWithNodeUUID(t *testing.T) {
+	rt := &Runtime{
+		usageSync: map[string]*userUsageSync{
+			"u1": {
+				BaseUsed:   500,
+				ResetCycle: "2026-12",
+				InFlight: []sentUsageBatch{
+					{BatchID: "b1", Bytes: 300, SentAt: time.Now().UTC()},
+				},
+			},
+		},
+	}
+	now := time.Now().UTC()
+	// Manual reset with non-empty nodeUUID and empty ackedOps must still clear stale InFlight.
+	eff, didReset := rt.reconcileMasterUsedLocked("node-1", nil, "traffic-reset:u1:1", snapSyncQuota, "u1", 0, "2026-12", now)
+	if eff != 0 || !didReset || len(rt.usageSync["u1"].InFlight) != 0 {
+		t.Fatalf("manual reset with nodeUUID leaked InFlight: eff=%d didReset=%v inFlight=%+v", eff, didReset, rt.usageSync["u1"].InFlight)
+	}
+	// Cycle rollover with non-empty nodeUUID must also clear stale InFlight.
+	rt.usageSync["u1"].InFlight = []sentUsageBatch{{BatchID: "b2", Bytes: 400, SentAt: now}}
+	eff, didReset = rt.reconcileMasterUsedLocked("node-1", nil, "sync-op", snapSyncQuota, "u1", 10, "2027-01", now)
+	if eff != 10 || !didReset || len(rt.usageSync["u1"].InFlight) != 0 {
+		t.Fatalf("cycle rollover with nodeUUID leaked InFlight: eff=%d didReset=%v inFlight=%+v", eff, didReset, rt.usageSync["u1"].InFlight)
+	}
+}
+
+func TestCommitSentUsageSkipsDoubleCountWhenSnapshotAlreadyAcked(t *testing.T) {
+	rt := &Runtime{
+		users: []coreadapter.UserSpec{{ID: "u1", QuotaBytes: 1500, UsedBytes: 1000}},
+		usageSync: map[string]*userUsageSync{
+			"u1": {BaseUsed: 1000},
+		},
+		lastNodeUUID: "node-1",
+		lastAckedOps: map[string]struct{}{
+			usageDedupOpID("node-1", "batch-1", "u1"): {},
+		},
+		sendingBatchID:      "batch-1",
+		sendingUserID:       "u1",
+		sendingRawBytes:     1000,
+		sendingAlreadyAcked: true,
+	}
+	rt.commitSentUsageItem("batch-1", pendingUsageItem{UserID: "u1", Bytes: 1000})
+	if rt.users[0].UsedBytes != 1000 {
+		t.Fatalf("commitSentUsageItem double-counted already-acked batch: UsedBytes=%d", rt.users[0].UsedBytes)
+	}
+	if len(rt.usageSync["u1"].InFlight) != 0 {
+		t.Fatalf("already-acked batch should not enter InFlight: %+v", rt.usageSync["u1"].InFlight)
+	}
+	if _, denied := rt.quotaDenied["u1"]; denied {
+		t.Fatal("user should not be falsely quota-denied after already-acked batch")
+	}
+
+	// enforcePendingQuota must also skip already-acked batches on retry.
+	rt.enforcePendingQuota(&pendingUsage{
+		BatchID: "batch-1",
+		Items:   []pendingUsageItem{{UserID: "u1", Bytes: 1000}},
+	}, nil)
+	if _, denied := rt.quotaDenied["u1"]; denied {
+		t.Fatal("enforcePendingQuota double-counted already-acked batch")
+	}
+
+	// Reset arriving mid-send on legacy Master must suppress post-reset double-add.
+	rtLegacy := &Runtime{
+		users: []coreadapter.UserSpec{{ID: "u1", QuotaBytes: 1500, UsedBytes: 1000}},
+		usageSync: map[string]*userUsageSync{
+			"u1": {BaseUsed: 1000, ResetCycle: "2026-12"},
+		},
+		sendingBatchID:  "legacy-b1",
+		sendingUserID:   "u1",
+		sendingRawBytes: 1000,
+	}
+	eff, didReset := rtLegacy.reconcileMasterUsedLocked("", nil, "traffic-reset:u1:1", snapSyncQuota, "u1", 0, "2026-12", time.Now().UTC())
+	if eff != 0 || !didReset || !rtLegacy.sendingReset {
+		t.Fatalf("legacy reset mid-send failed: eff=%d didReset=%v sendingReset=%v", eff, didReset, rtLegacy.sendingReset)
+	}
+	rtLegacy.users[0].UsedBytes = 0
+	rtLegacy.commitSentUsageItem("legacy-b1", pendingUsageItem{UserID: "u1", Bytes: 1000})
+	if rtLegacy.users[0].UsedBytes != 0 || len(rtLegacy.usageSync["u1"].InFlight) != 0 {
+		t.Fatalf("commitSentUsageItem re-added pre-reset batch: used=%d inFlight=%+v", rtLegacy.users[0].UsedBytes, rtLegacy.usageSync["u1"].InFlight)
+	}
+
+	// Multi-user pending batch + disk pruning on reset must survive restart and
+	// never rely on wall-clock comparisons.
+	multiDir := t.TempDir()
+	rtMulti := &Runtime{
+		dir: multiDir,
+		users: []coreadapter.UserSpec{
+			{ID: "u1", QuotaBytes: 1500, UsedBytes: 0},
+			{ID: "u2", QuotaBytes: 1500, UsedBytes: 0},
+		},
+		usageSync: map[string]*userUsageSync{
+			"u1": {BaseUsed: 1000, ResetCycle: "2026-12"},
+			"u2": {BaseUsed: 1000, ResetCycle: "2026-12"},
+		},
+	}
+	batchGen := rtMulti.snapshotResetGen()
+	pend := &pendingUsage{
+		BatchID: "b-multi-1",
+		Items: []pendingUsageItem{
+			{UserID: "u1", Bytes: 500},
+			{UserID: "u2", Bytes: 1500},
+		},
+	}
+	if err := rtMulti.savePendingUsage(pend); err != nil {
+		t.Fatal(err)
+	}
+	_, u2Reset := rtMulti.reconcileMasterUsedLocked("node-1", nil, "traffic-reset:u2:1", snapSyncQuota, "u2", 0, "2026-12", time.Now().UTC())
+	if !u2Reset {
+		t.Fatal("expected u2 reset to report didReset=true")
+	}
+	rtMulti.enforcePendingQuota(pend, batchGen)
+	if _, denied := rtMulti.quotaDenied["u2"]; denied {
+		t.Fatal("enforcePendingQuota must skip pre-reset pending item for u2")
+	}
+	rtMulti.prunePendingUsageUsers([]string{"u2"})
+	// Simulate an agent restart: fresh Runtime (empty in-memory resetGen) loads pending-usage.json.
+	rtRestarted := &Runtime{
+		dir: multiDir,
+		users: []coreadapter.UserSpec{
+			{ID: "u1", QuotaBytes: 1500, UsedBytes: 0},
+			{ID: "u2", QuotaBytes: 1500, UsedBytes: 0},
+		},
+	}
+	var sentUsers []string
+	rtRestarted.sender = func(_ string, params any) error {
+		if m, ok := params.(map[string]any); ok {
+			if uid, ok := m["user_id"].(string); ok {
+				sentUsers = append(sentUsers, uid)
+			}
+		}
+		return nil
+	}
+	rtRestarted.FlushUsage()
+	if strings.Join(sentUsers, ",") != "u1" {
+		t.Fatalf("restarted FlushUsage must skip pruned pre-reset u2 and send only u1, got %v", sentUsers)
 	}
 }

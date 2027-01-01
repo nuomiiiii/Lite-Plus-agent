@@ -143,6 +143,16 @@ func TestWindowsTerminalCommandLine(t *testing.T) {
 		t.Fatalf("powershell command line was modified: %q", got)
 	}
 
+	spacedPowerShell := windowsTerminalCommandLine(func(name string) (string, error) {
+		if name != "powershell.exe" {
+			t.Fatalf("lookup name = %q", name)
+		}
+		return `C:\Program Files\PowerShell\7\powershell.exe`, nil
+	})
+	if spacedPowerShell != `"C:\Program Files\PowerShell\7\powershell.exe"` {
+		t.Fatalf("spaced powershell command line = %q", spacedPowerShell)
+	}
+
 	missing := windowsTerminalCommandLine(func(string) (string, error) {
 		return "", errors.New("not found")
 	})
@@ -155,5 +165,25 @@ func TestWindowsTerminalCommandLine(t *testing.T) {
 	})
 	if empty != "cmd.exe /f:on" {
 		t.Fatalf("blank powershell command line = %q", empty)
+	}
+
+	spacedCmd := windowsTerminalCommandLine(func(name string) (string, error) {
+		if name == "cmd.exe" {
+			return `C:\Program Files\Custom Shell\cmd.exe`, nil
+		}
+		return "", errors.New("not found")
+	})
+	if spacedCmd != `"C:\Program Files\Custom Shell\cmd.exe" /f:on` {
+		t.Fatalf("spaced cmd.exe command line = %q", spacedCmd)
+	}
+
+	systemCmd := windowsTerminalCommandLine(func(name string) (string, error) {
+		if name == "cmd.exe" {
+			return `C:\Windows\System32\cmd.exe`, nil
+		}
+		return "", errors.New("not found")
+	})
+	if systemCmd != `"C:\Windows\System32\cmd.exe" /f:on` {
+		t.Fatalf("system cmd.exe command line = %q", systemCmd)
 	}
 }

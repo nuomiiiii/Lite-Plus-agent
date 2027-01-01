@@ -7,6 +7,8 @@ import (
 	"runtime/debug"
 	"testing"
 	"time"
+
+	monitoring "github.com/nuomiiiii/lite-agent/monitoring/unit"
 )
 
 func TestPickAgentMemoryLimit(t *testing.T) {
@@ -60,47 +62,47 @@ func TestPickAgentMemoryLimit(t *testing.T) {
 }
 
 func TestParseCPUMax(t *testing.T) {
-	if n, ok := parseCPUMax("max 100000"); ok {
+	if n, ok := monitoring.ParseCgroupCPUMaxCores("max 100000"); ok {
 		t.Fatalf("unlimited parsed as %d", n)
 	}
-	n, ok := parseCPUMax("100000 100000")
+	n, ok := monitoring.ParseCgroupCPUMaxCores("100000 100000")
 	if !ok || n != 1 {
 		t.Fatalf("1 cpu quota = %d %v", n, ok)
 	}
-	n, ok = parseCPUMax("200000 100000")
+	n, ok = monitoring.ParseCgroupCPUMaxCores("200000 100000")
 	if !ok || n != 2 {
 		t.Fatalf("2 cpu quota = %d %v", n, ok)
 	}
-	n, ok = parseCPUMax("150000 100000")
+	n, ok = monitoring.ParseCgroupCPUMaxCores("150000 100000")
 	if !ok || n != 2 {
 		t.Fatalf("1.5 cpu ceil = %d %v", n, ok)
 	}
 }
 
 func TestParseCPUSet(t *testing.T) {
-	n, ok := parseCPUSet("0")
+	n, ok := monitoring.ParseCPUSetCount("0")
 	if !ok || n != 1 {
 		t.Fatalf("single = %d %v", n, ok)
 	}
-	n, ok = parseCPUSet("0-1")
+	n, ok = monitoring.ParseCPUSetCount("0-1")
 	if !ok || n != 2 {
 		t.Fatalf("range = %d %v", n, ok)
 	}
-	n, ok = parseCPUSet("0-1,3")
+	n, ok = monitoring.ParseCPUSetCount("0-1,3")
 	if !ok || n != 3 {
 		t.Fatalf("list = %d %v", n, ok)
 	}
 }
 
 func TestParseCgroupBytes(t *testing.T) {
-	if _, ok := parseCgroupBytes("max"); ok {
+	if _, ok := monitoring.ParseCgroupMemBytes("max"); ok {
 		t.Fatal("max should be unlimited")
 	}
-	n, ok := parseCgroupBytes("268435456")
+	n, ok := monitoring.ParseCgroupMemBytes("268435456")
 	if !ok || n != 256<<20 {
 		t.Fatalf("256MiB = %d %v", n, ok)
 	}
-	if _, ok := parseCgroupBytes("9223372036854771712"); ok {
+	if _, ok := monitoring.ParseCgroupMemBytes("9223372036854771712"); ok {
 		t.Fatal("v1 unlimited sentinel")
 	}
 }

@@ -19,6 +19,8 @@ func TestSingBoxTCPDualWildcardStarts(t *testing.T) {
 		{"anytls", "tls"},
 		{"anytls", "reality"},
 		{"vless", "reality"},
+		{"hysteria2", "tls"},
+		{"tuic", "tls"},
 	} {
 		t.Run(tc.protocol+"/"+tc.security, func(t *testing.T) {
 			testSingBoxDualWildcardStart(t, tc.protocol, tc.security)
@@ -41,7 +43,7 @@ func testSingBoxDualWildcardStart(t *testing.T, protocol, security string) {
 	if err := core.Start(context.Background(), []InboundSpec{in}); err != nil {
 		t.Fatalf("dual-stack %s/%s failed to start: %v", protocol, security, err)
 	}
-	hosts := publicCoreListenHosts(FrontListenHosts("dual", in.Listen), "tcp4")
+	hosts := publicListenHostsForProtocol(FrontListenHosts("dual", in.Listen), inboundListensTCP(in), inboundListensUDP(in))
 	if udpInbound(protocol) {
 		assertWildcardUDPHeld(t, in.Port, hosts)
 		return
@@ -161,5 +163,12 @@ func TestSingBoxPublicUDPListenUsesPacketProbe(t *testing.T) {
 	}
 	if strings.Contains(text, `publicCoreListenHosts(hosts, "tcp4")`) {
 		t.Fatal("sing-box public listen hosts still hardcode tcp4")
+	}
+	stackRaw, err := os.ReadFile("listen_stack.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(stackRaw), `probeOverlappingPacket("udp4", "udp6")`) {
+		t.Fatal("UDP overlap probe must use dual-stack udp network, not udp6 (which forces IPV6_V6ONLY)")
 	}
 }

@@ -32,8 +32,15 @@ func NewRouteTask(conn *ws.SafeConn, task v2.RouteParams) {
 	if task.IPVersion != 4 && task.IPVersion != 6 {
 		task.IPVersion = 4
 	}
+	resolvedDest, resolveErr := resolveRouteTarget(task.Target, task.IPVersion)
 	routeProbeMu.Lock()
-	hops, err := runRouteProbe(task.Target, task.IPVersion, task.MaxHops)
+	var hops []v2.RouteHop
+	var err error
+	if resolveErr != nil {
+		err = resolveErr
+	} else {
+		hops, err = runRouteProbe(resolvedDest.String(), task.IPVersion, task.MaxHops)
+	}
 	routeProbeMu.Unlock()
 	finishedAt := time.Now()
 	errText := ""
@@ -41,7 +48,11 @@ func NewRouteTask(conn *ws.SafeConn, task v2.RouteParams) {
 		errText = err.Error()
 		log.Printf("Return route task %d failed: %v", task.TaskID, err)
 	}
-	payload := v2.BuildRouteResultPayload(task, hops, errText, finishedAt, routeResolvedTarget(task.Target, task.IPVersion, hops), routeTargetReached(hops, task.Target, task.IPVersion))
+	resolvedIP := ""
+	if resolvedDest != nil {
+		resolvedIP = resolvedDest.String()
+	}
+	payload := v2.BuildRouteResultPayload(task, hops, errText, finishedAt, resolvedIP, routeTargetReachedIP(hops, resolvedDest))
 	reportV2Result(conn, payload, "Failed to upload return route result")
 }
 
@@ -189,17 +200,8 @@ func routePeerIP(addr net.Addr) string {
 	}
 }
 
-func routeResolvedTarget(target string, version int, _ []v2.RouteHop) string {
-	dest, err := resolveRouteTarget(target, version)
-	if err != nil || dest == nil {
-		return ""
-	}
-	return dest.String()
-}
-
-func routeTargetReached(hops []v2.RouteHop, target string, version int) bool {
-	dest, err := resolveRouteTarget(target, version)
-	if err != nil || dest == nil {
+func routeTargetReachedIP(hops []v2.RouteHop, dest net.IP) bool {
+	if dest == nil {
 		return false
 	}
 	for _, hop := range hops {

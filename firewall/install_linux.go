@@ -22,7 +22,33 @@ func canInstallNftables() bool {
 	return !lookPath("nft") && !lookPath("iptables")
 }
 
+func runNftablesInstallLocked(wasActive, wasEnabled bool) error {
+	hadNft := lookPath("nft")
+	steps := nftablesInstallPlan(lookPath)
+	if len(steps) == 0 {
+		return fmt.Errorf("未找到 apt / dnf / yum / zypper / apk / opkg / pacman，请先手动安装 nftables")
+	}
+	if steps[0].Name == "apt-get" {
+		restore := suppressServiceStart()
+		defer restore()
+	}
+	for _, step := range steps {
+		if _, err := runCmdEnv(nftInstallTimeout, step.Env, step.Name, step.Args...); err != nil {
+			return fmt.Errorf("安装或更新 nftables 失败: %v", err)
+		}
+	}
+	if !hadNft && !wasActive && !wasEnabled {
+		disableNftablesService()
+	}
+	if !lookPath("nft") {
+		return fmt.Errorf("已尝试安装 nftables，但仍找不到 nft 命令")
+	}
+	return nil
+}
+
 func installNftables() v2.FirewallResultParams {
+	pkgInstallMu.Lock()
+	defer pkgInstallMu.Unlock()
 	result := currentBackend().snapshot()
 	result.Kind = v2.FirewallKindInstall
 	if !privileged() {
@@ -35,30 +61,10 @@ func installNftables() v2.FirewallResultParams {
 		result.CanInstallNftables = false
 		return withLiveBackend(result)
 	}
-	steps := nftablesInstallPlan(lookPath)
-	if len(steps) == 0 {
-		result.Status = v2.FirewallStatusError
-		result.Error = "未找到 apt / dnf / yum / zypper / apk / opkg / pacman，请先手动安装 nftables"
-		return result
-	}
 	wasActive, wasEnabled := nftablesServiceState()
-	if steps[0].Name == "apt-get" {
-		restore := suppressServiceStart()
-		defer restore()
-	}
-	for _, step := range steps {
-		if _, err := runCmdEnv(nftInstallTimeout, step.Env, step.Name, step.Args...); err != nil {
-			result.Status = v2.FirewallStatusError
-			result.Error = fmt.Sprintf("安装 nftables 失败: %v", err)
-			return result
-		}
-	}
-	if !wasActive && !wasEnabled {
-		disableNftablesService()
-	}
-	if !lookPath("nft") {
+	if err := runNftablesInstallLocked(wasActive, wasEnabled); err != nil {
 		result.Status = v2.FirewallStatusError
-		result.Error = "已尝试安装 nftables，但仍找不到 nft 命令"
+		result.Error = err.Error()
 		return result
 	}
 	result.Status = v2.FirewallStatusOK

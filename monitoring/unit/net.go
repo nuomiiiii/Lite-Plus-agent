@@ -117,20 +117,22 @@ func countProcNetFile(path string) (int, error) {
 }
 
 var (
-	// 预定义常见的回环和虚拟接口名称
-	loopbackNames = map[string]struct{}{
-		"br":      {},
-		"cni":     {},
-		"docker":  {},
-		"podman":  {},
-		"flannel": {},
-		"lo":      {},
-		"veth":    {}, // Docker
-		"virbr":   {}, // KVM
-		"vmbr":    {}, // Proxmox
-		"tap":     {},
-		"fwbr":    {},
-		"fwpr":    {},
+	// 回环接口始终排除（即便在 include-nics 中指定）
+	strictLoopbackPrefixes = []string{"lo"}
+
+	// 默认排除的常见虚拟/网桥接口前缀；可通过 --include-nics 显式包含（如 vmbr0、br-lan）
+	defaultExcludedVirtualPrefixes = []string{
+		"br",
+		"cni",
+		"docker",
+		"podman",
+		"flannel",
+		"veth", // Docker
+		"virbr", // KVM
+		"vmbr",  // Proxmox
+		"tap",
+		"fwbr",
+		"fwpr",
 	}
 )
 
@@ -228,6 +230,7 @@ func NetworkSpeed() (totalUp, totalDown, upSpeed, downSpeed uint64, err error) {
 	// 如果设置了月重置（非0），统计totalUp、totalDown
 	resetDay := runtimeconfig.MonthRotateDay()
 	if resetDay != 0 {
+		netstatic.SetNicFilter(ShouldIncludeNic)
 		netstatic.SetResetClock(resetDay, runtimeconfig.MonthRotateTime(), runtimeconfig.MonthRotateTimezone())
 		netstatic.StartOrContinue() // 确保netstatic在运行
 		now := uint64(time.Now().Unix())
@@ -267,24 +270,33 @@ func NetworkSpeed() (totalUp, totalDown, upSpeed, downSpeed uint64, err error) {
 	return getNetworkSpeedFallback(includeNics, excludeNics)
 }
 
+const sharedIOCountersMaxAge = 2500 * time.Millisecond
+
 func getNetworkSpeedFallback(includeNics, excludeNics map[string]struct{}) (totalUp, totalDown, upSpeed, downSpeed uint64, err error) {
-	totalUp, totalDown, err = collectNetworkTotals(includeNics, excludeNics)
+	var sampledAt time.Time
+	totalUp, totalDown, sampledAt, err = collectNetworkTotalsWithTime(includeNics, excludeNics)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
 
-	upSpeed, downSpeed = updateNetworkSpeedSample(totalUp, totalDown, time.Now())
+	upSpeed, downSpeed = updateNetworkSpeedSample(totalUp, totalDown, sampledAt)
 	return totalUp, totalDown, upSpeed, downSpeed, nil
 }
 
-func collectNetworkTotals(includeNics, excludeNics map[string]struct{}) (totalUp, totalDown uint64, err error) {
-	ioCounters, err := net.IOCounters(true)
-	if err != nil {
-		return 0, 0, fmt.Errorf("failed to get network IO counters: %w", err)
+func collectNetworkTotalsWithTime(includeNics, excludeNics map[string]struct{}) (totalUp, totalDown uint64, sampledAt time.Time, err error) {
+	ioCounters, cachedAt, ok := netstatic.LatestIOCounters(sharedIOCountersMaxAge)
+	if ok && cachedAt.After(lastNetworkSpeedSampledAt()) {
+		sampledAt = cachedAt
+	} else {
+		ioCounters, err = net.IOCounters(true)
+		if err != nil {
+			return 0, 0, time.Time{}, fmt.Errorf("failed to get network IO counters: %w", err)
+		}
+		sampledAt = time.Now()
 	}
 
 	if len(ioCounters) == 0 {
-		return 0, 0, fmt.Errorf("no network interfaces found")
+		return 0, 0, time.Time{}, fmt.Errorf("no network interfaces found")
 	}
 
 	for _, interfaceStats := range ioCounters {
@@ -294,7 +306,7 @@ func collectNetworkTotals(includeNics, excludeNics map[string]struct{}) (totalUp
 		}
 	}
 
-	return totalUp, totalDown, nil
+	return totalUp, totalDown, sampledAt, nil
 }
 
 type networkSpeedState struct {
@@ -305,6 +317,12 @@ type networkSpeedState struct {
 }
 
 var networkSpeedSample networkSpeedState
+
+func lastNetworkSpeedSampledAt() time.Time {
+	networkSpeedSample.Lock()
+	defer networkSpeedSample.Unlock()
+	return networkSpeedSample.sampledAt
+}
 
 func updateNetworkSpeedSample(totalUp, totalDown uint64, now time.Time) (upSpeed, downSpeed uint64) {
 	networkSpeedSample.Lock()
@@ -340,39 +358,59 @@ func safeCounterDelta(current, previous uint64) uint64 {
 }
 
 func parseNics(nics string) map[string]struct{} {
-	if nics == "" {
+	if strings.TrimSpace(nics) == "" {
 		return nil
 	}
 	nicSet := make(map[string]struct{})
 	for _, nic := range strings.Split(nics, ",") {
-		nicSet[strings.TrimSpace(nic)] = struct{}{}
+		if trimmed := strings.TrimSpace(nic); trimmed != "" {
+			nicSet[trimmed] = struct{}{}
+		}
+	}
+	if len(nicSet) == 0 {
+		return nil
 	}
 	return nicSet
 }
 
 func shouldInclude(nicName string, includeNics, excludeNics map[string]struct{}) bool {
-	// 默认排除回环接口
-	for loopbackName := range loopbackNames {
-		if strings.HasPrefix(nicName, loopbackName) {
+	// 回环接口始终排除
+	for _, prefix := range strictLoopbackPrefixes {
+		if strings.HasPrefix(nicName, prefix) {
 			return false
 		}
 	}
 
-	// 如果定义了白名单，则只包括白名单中的接口
-	for pattern := range includeNics {
-		if matched, _ := filepath.Match(pattern, nicName); matched {
-			return true
-		}
-	}
-
-	// 如果定义了黑名单，则排除黑名单中的接口
+	// 显式黑名单优先生效
 	for pattern := range excludeNics {
 		if matched, _ := filepath.Match(pattern, nicName); matched {
 			return false
 		}
 	}
 
-	return len(includeNics) == 0 // 如果没有定义白名单，则默认包含所有非回环接口
+	// 显式白名单允许覆盖默认虚拟/网桥排除（如 Proxmox vmbr0、OpenWrt br-lan）
+	if len(includeNics) > 0 {
+		for pattern := range includeNics {
+			if matched, _ := filepath.Match(pattern, nicName); matched {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 未配置白名单时，默认排除常见虚拟/网桥接口
+	for _, prefix := range defaultExcludedVirtualPrefixes {
+		if strings.HasPrefix(nicName, prefix) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// ShouldIncludeNic evaluates nicName against the live runtime NIC filters.
+func ShouldIncludeNic(nicName string) bool {
+	return shouldInclude(nicName, parseNics(runtimeconfig.IncludeNics()), parseNics(runtimeconfig.ExcludeNics()))
 }
 
 func InterfaceList() ([]string, error) {

@@ -1620,11 +1620,14 @@ func withHopTLSRoots(t *testing.T, certPEM string) {
 	}
 	hopTLSMu.Lock()
 	prev := hopTLSRootCAs
+	prevPEM := hopTLSRootPEM
 	hopTLSRootCAs = pool
+	hopTLSRootPEM = certPEM
 	hopTLSMu.Unlock()
 	t.Cleanup(func() {
 		hopTLSMu.Lock()
 		hopTLSRootCAs = prev
+		hopTLSRootPEM = prevPEM
 		hopTLSMu.Unlock()
 	})
 }

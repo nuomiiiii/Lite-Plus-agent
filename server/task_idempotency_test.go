@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -254,7 +255,7 @@ func TestRecoverInterruptedTasksBoundsWorkersAndAcks(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		return true
 	}
-	recoverInterruptedTasksWith(store, upload)
+	recoverPendingReportsWith(context.Background(), store, upload)
 	if max.Load() > int32(recoverWorkerCount) {
 		t.Fatalf("recover concurrency = %d, want <= %d", max.Load(), recoverWorkerCount)
 	}

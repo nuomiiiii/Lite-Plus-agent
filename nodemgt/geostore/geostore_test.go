@@ -176,3 +176,42 @@ func TestEnsureFallsBackToSecondURL(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSafeGeoRedirectBlocksHTTPSDowngrade(t *testing.T) {
+	httpsReq, _ := http.NewRequest(http.MethodGet, "https://example.com/geoip.dat", nil)
+	httpReq, _ := http.NewRequest(http.MethodGet, "http://example.com/geoip.dat", nil)
+	if err := safeGeoRedirect(httpReq, []*http.Request{httpsReq}); err == nil {
+		t.Fatal("expected error on https->http redirect downgrade")
+	}
+	httpsTarget, _ := http.NewRequest(http.MethodGet, "https://cdn.example.com/geoip.dat", nil)
+	if err := safeGeoRedirect(httpsTarget, []*http.Request{httpsReq}); err != nil {
+		t.Fatalf("https->https redirect should succeed: %v", err)
+	}
+	for _, badURL := range []string{
+		"https://127.0.0.1/secret",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://localhost/admin",
+		"https://metadata.google.internal/",
+	} {
+		badReq, _ := http.NewRequest(http.MethodGet, badURL, nil)
+		if err := safeGeoRedirect(badReq, []*http.Request{httpsReq}); err == nil {
+			t.Fatalf("expected error on SSRF redirect to %s", badURL)
+		}
+	}
+}
+
+func TestEnsureRejectsPathTraversalGeoCodes(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"../../evil", "../outside", "a/b", `a\b`, ".hidden"} {
+		if ValidCode(bad) {
+			t.Fatalf("ValidCode(%q) = true, want false", bad)
+		}
+		if err := store.Ensure(context.Background(), []string{bad}, nil, "sing-box"); err == nil {
+			t.Fatalf("Ensure accepted path-traversal geosite code %q", bad)
+		}
+	}
+}

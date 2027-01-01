@@ -9,12 +9,6 @@ import (
 	"time"
 )
 
-type sshFileSnap struct {
-	path    string
-	data    []byte
-	existed bool
-}
-
 func windowsSSHConfigPath() string {
 	base := os.Getenv("ProgramData")
 	if base == "" {
@@ -48,53 +42,93 @@ func windowsSSHConfigPorts() []string {
 	return parseSSHConfigPorts(string(raw))
 }
 
-func snapshotSSHConfigs() []sshFileSnap {
+func snapshotSSHConfigs() sshConfigSnap {
 	path := windowsSSHConfigPath()
 	snap := sshFileSnap{path: path}
+	if _, err := os.Stat(path); err == nil || !os.IsNotExist(err) {
+		snap.existed = true
+	}
 	if raw, err := os.ReadFile(path); err == nil {
 		snap.existed = true
+		snap.readable = true
 		snap.data = raw
 	}
-	return []sshFileSnap{snap}
+	return sshConfigSnap{files: []sshFileSnap{snap}}
 }
 
-func restoreSSHConfigs(snaps []sshFileSnap) {
-	if len(snaps) == 0 {
+func restoreSSHConfigs(snap sshConfigSnap) {
+	if len(snap.files) == 0 {
 		return
 	}
-	for _, snap := range snaps {
-		if !snap.existed {
-			_ = os.Remove(snap.path)
+	for _, f := range snap.files {
+		if !f.existed {
+			_ = os.Remove(f.path)
 			continue
 		}
-		_ = os.WriteFile(snap.path, snap.data, 0o644)
+		if !f.readable {
+			continue
+		}
+		_ = os.WriteFile(f.path, f.data, 0o644)
 	}
 	_ = reloadSSH()
 }
 
-func syncSSHListenPort(raw string) error {
+func syncSSHListenPort(raw string) (bool, error) {
 	port := keepPort(raw)
 	if port == "" {
-		return nil
+		return false, nil
 	}
 	if detectedSSHPort() == port {
-		return nil
+		return false, nil
 	}
 	if !windowsSSHDPresent() {
-		return fmt.Errorf("本机没有 OpenSSH，无法改 SSH 监听端口")
+		return false, fmt.Errorf("本机没有 OpenSSH，无法改 SSH 监听端口")
 	}
 	path := windowsSSHConfigPath()
 	current, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("读取 sshd_config: %w", err)
+		return false, fmt.Errorf("读取 sshd_config: %w", err)
 	}
 	if err := os.WriteFile(path, []byte(rewriteSSHConfigPort(string(current), port)), 0o644); err != nil {
-		return err
+		return true, err
+	}
+	if err := testWindowsSSHConfig(path); err != nil {
+		return true, fmt.Errorf("sshd 配置检查失败: %w", err)
 	}
 	if err := reloadSSH(); err != nil {
-		return err
+		return true, err
 	}
-	return nil
+	return true, nil
+}
+
+func testWindowsSSHConfig(path string) error {
+	bin := "sshd"
+	if !lookPath(bin) {
+		sysRoot := os.Getenv("SystemRoot")
+		if sysRoot == "" {
+			sysRoot = `C:\Windows`
+		}
+		progFiles := os.Getenv("ProgramFiles")
+		if progFiles == "" {
+			progFiles = `C:\Program Files`
+		}
+		found := ""
+		for _, candidate := range []string{
+			filepath.Join(sysRoot, "System32", "OpenSSH", "sshd.exe"),
+			filepath.Join(progFiles, "OpenSSH", "sshd.exe"),
+		} {
+			if _, err := os.Stat(candidate); err == nil {
+				found = candidate
+				break
+			}
+		}
+		if found == "" {
+			return nil
+		}
+		bin = found
+	}
+	_, err := runCmd(cmdTimeout, bin, "-t", "-f", path)
+	return err
 }
 
 func reloadSSH() error {

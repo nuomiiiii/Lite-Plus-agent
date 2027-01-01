@@ -43,7 +43,7 @@ func TestIPLimitPacketConnReservesSSHeaderRoom(t *testing.T) {
 
 func TestIPLimitPacketConnCloseReleasesIPOnce(t *testing.T) {
 	n := 0
-	c := &ipLimitPacketConn{PacketConn: headroomPacketConn{}, release: func() { n++ }}
+	c := &ipLimitPacketConn{PacketConn: headroomPacketConn{}, ipCloseState: ipCloseState{release: func() { n++ }}}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -66,5 +66,19 @@ func TestIPLimitConnExposesUpstream(t *testing.T) {
 	}
 	if u.Upstream() != left {
 		t.Fatalf("upstream became %T", u.Upstream())
+	}
+}
+
+func TestIPCloseStateSetReleaseAfterCloseRunsOnce(t *testing.T) {
+	var s ipCloseState
+	if s.addCloseHook(func() {}) {
+		t.Fatal("addCloseHook must return false when release is nil")
+	}
+	s.fireRelease()
+	called := 0
+	s.setRelease(func() { called++ })
+	s.fireRelease()
+	if called != 1 {
+		t.Fatalf("setRelease after close must invoke release once, got %d", called)
 	}
 }

@@ -164,49 +164,53 @@ func (p *policyEngine) acquireIP(userID, ip string, limit int) (func(), bool) {
 }
 
 func (p *policyEngine) ipLimit(userID string) int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, u := range p.users {
-		if u.ID == userID {
-			return u.DeviceLimit
-		}
+	if st := p.lookupState(userID); st != nil {
+		return st.spec.DeviceLimit
 	}
 	return 0
 }
 
 func (p *policyEngine) setSkipCoreIP(tags []string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.skipCoreIP = map[string]struct{}{}
+	next := make(map[string]struct{}, len(tags))
 	for _, tag := range tags {
 		if tag != "" {
-			p.skipCoreIP[tag] = struct{}{}
+			next[tag] = struct{}{}
 		}
 	}
+	p.skipCoreIP.Store(&next)
 }
 
 func (p *policyEngine) skipCoreIPTag(tag string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	_, ok := p.skipCoreIP[tag]
+	if p == nil || tag == "" {
+		return false
+	}
+	m := p.skipCoreIP.Load()
+	if m == nil {
+		return false
+	}
+	_, ok := (*m)[tag]
 	return ok
 }
 
 func (p *policyEngine) setMeterCore(tags []string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.meterCore = map[string]struct{}{}
+	next := make(map[string]struct{}, len(tags))
 	for _, tag := range tags {
 		if tag != "" {
-			p.meterCore[tag] = struct{}{}
+			next[tag] = struct{}{}
 		}
 	}
+	p.meterCore.Store(&next)
 }
 
 func (p *policyEngine) meterCoreTag(tag string) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	_, ok := p.meterCore[tag]
+	if p == nil || tag == "" {
+		return false
+	}
+	m := p.meterCore.Load()
+	if m == nil {
+		return false
+	}
+	_, ok := (*m)[tag]
 	return ok
 }
 
@@ -218,38 +222,29 @@ func (p *policyEngine) accountLinkBytesContext(userID string, n int, stop <-chan
 	if n <= 0 {
 		return true
 	}
-	if p.userBlocked(userID) {
-		return false
-	}
-	if p.quota.Room(userID) == 0 {
-		p.deny(userID)
-		return false
-	}
 	for rem := n; rem > 0; {
-		if p.userBlocked(userID) {
-			return false
-		}
-		got, ok := p.takeBytes(userID, rem, stop)
+		got, exhausted, ok := p.takeBytesEx(userID, rem, stop)
 		if !ok {
 			if stop != nil {
 				select {
 				case <-stop:
-					if p.quota.Room(userID) == 0 {
+					if exhausted || p.quota.Room(userID) == 0 {
 						p.deny(userID)
 					}
 					return false
 				default:
 				}
 			}
-			if !p.userBlocked(userID) {
+			if exhausted || !p.userBlocked(userID) {
 				p.deny(userID)
 			}
 			return false
 		}
 		rem -= got
-	}
-	if p.quota.Room(userID) == 0 {
-		p.deny(userID)
+		if exhausted {
+			p.deny(userID)
+			return rem == 0
+		}
 	}
 	return true
 }

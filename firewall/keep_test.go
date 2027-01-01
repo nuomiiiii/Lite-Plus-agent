@@ -88,6 +88,46 @@ func TestRuleSafeRejectsInjection(t *testing.T) {
 	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "22", Stack: "v4", Source: "fe80::1%eth0"}) {
 		t.Fatal("source zone injection")
 	}
+	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "22", Stack: "v4", Source: "1.2.3.4/24; drop"}) {
+		t.Fatal("malformed cidr suffix injection")
+	}
+	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "22", Stack: "v4", Source: "1.2.3.4/99"}) {
+		t.Fatal("out-of-range cidr prefix")
+	}
+	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "22", Stack: "v6", Source: "::ffff:1.2.3.4"}) {
+		t.Fatal("4-in-6 source must be rejected")
+	}
+	if !ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "22", Stack: "v4", Source: "1.2.3.4/24"}) {
+		t.Fatal("valid v4 cidr must be accepted")
+	}
+	if !ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "22", Stack: "v6", Source: "2001:db8::/32"}) {
+		t.Fatal("valid v6 cidr must be accepted")
+	}
+	if ruleSafe(v2.FirewallRule{Action: "DENY", Protocol: "tcp", Port: "22", Stack: "v4"}) {
+		t.Fatal("unnormalized uppercase action must fail ruleSafe")
+	}
+	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "+80", Stack: "v4"}) {
+		t.Fatal("signed port must fail ruleSafe")
+	}
+	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "022", Stack: "v4"}) ||
+		ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "080", Stack: "v4"}) {
+		t.Fatal("leading-zero port must fail ruleSafe (octal in nftables)")
+	}
+	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "80\n", Stack: "v4"}) {
+		t.Fatal("padded port must fail ruleSafe")
+	}
+	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "80", Stack: "v4", Source: " 1.2.3.4 "}) {
+		t.Fatal("padded source must fail ruleSafe")
+	}
+	if ruleSafe(v2.FirewallRule{Action: "allow", Protocol: "tcp", Port: "80", Stack: "v4", Source: "2001:db8::1"}) {
+		t.Fatal("v6 source on v4 stack must fail ruleSafe")
+	}
+	normalized := enabledRules(v2.FirewallIntent{Rules: []v2.FirewallRule{{
+		ID: "r1", Enabled: true, Action: " DENY ", Protocol: " TCP ", Port: " 443 ", Stack: " V4 ", Source: " 1.2.3.4 ",
+	}}})
+	if len(normalized) != 1 || normalized[0].Action != v2.FirewallActionDeny || normalized[0].Source != "1.2.3.4" {
+		t.Fatalf("enabledRules must canonicalize legacy padded/uppercase rules safely: %+v", normalized)
+	}
 	if !portSpecOK("1000-2000") || portSpecOK("2000-1000") || portSpecOK("22-22-22") {
 		t.Fatal("port range")
 	}

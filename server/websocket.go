@@ -373,6 +373,7 @@ func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
 		}
 		return nil, err
 	}
+	conn.SetReadLimit(16 << 20)
 
 	return ws.NewSafeConn(conn), nil
 }
@@ -553,7 +554,7 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 	case v2.MethodAgentRemote:
 		var p v2.RemoteRequestParams
 		if err := v2.BindParams(params, &p); err == nil && p.RequestID != "" && p.Ticket != "" {
-			go establishRemoteConnection(flags.Token, p.RequestID, p.Ticket, flags.Endpoint)
+			go establishRemoteConnection(flags.Token, p.RequestID, p.Ticket, flags.Endpoint, p.StartDir)
 			return true
 		} else {
 			log.Printf("bad v2 remote params: %v", err)
@@ -586,7 +587,7 @@ func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventI
 	return false
 }
 
-func establishRemoteConnection(token, id, ticket, endpoint string) {
+func establishRemoteConnection(token, id, ticket, endpoint, startDir string) {
 	endpoint = strings.TrimSuffix(endpoint, "/") + "/api/clients/remote"
 	endpoint = "ws" + strings.TrimPrefix(endpoint, "http")
 	if convertedEndpoint, err := utils.ConvertIDNToASCII(endpoint); err == nil {
@@ -601,7 +602,7 @@ func establishRemoteConnection(token, id, ticket, endpoint string) {
 		return
 	}
 	conn.SetReadLimit(remoteWebSocketReadLimit)
-	terminal.StartRemoteSession(conn)
+	terminal.StartRemoteSessionWithDir(conn, startDir)
 	_ = conn.Close()
 }
 

@@ -128,6 +128,7 @@ type RouteParams struct {
 type RemoteRequestParams struct {
 	RequestID string `json:"request_id"`
 	Ticket    string `json:"ticket"`
+	StartDir  string `json:"start_dir,omitempty"`
 }
 
 type MCPExecParams struct {

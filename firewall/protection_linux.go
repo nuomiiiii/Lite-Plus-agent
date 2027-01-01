@@ -4,6 +4,7 @@ package firewall
 
 import (
 	"fmt"
+	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
@@ -157,7 +158,7 @@ func protectionUpgradeEnableLocked(result v2.ProtectionResultParams) v2.Protecti
 		result.Phase = v2.ProtectionUpgradePhaseFailed
 		return result
 	}
-	if err := enableProtectionRuntimeLocked(state, false); err != nil {
+	if err := enableProtectionRuntimeLocked(state); err != nil {
 		state.RuntimeEnabled = false
 		_ = saveProtection(state)
 		_ = removeProtectionTable()
@@ -184,30 +185,12 @@ func protectionUpgradeEnableLocked(result v2.ProtectionResultParams) v2.Protecti
 }
 
 func installOrUpdateNftables(wasActive, wasEnabled bool) error {
+	pkgInstallMu.Lock()
+	defer pkgInstallMu.Unlock()
 	if !privileged() {
 		return fmt.Errorf("Agent 需要 root 或 CAP_NET_ADMIN")
 	}
-	hadNft := lookPath("nft")
-	steps := nftablesInstallPlan(lookPath)
-	if len(steps) == 0 {
-		return fmt.Errorf("未找到 apt / dnf / yum / zypper / apk / opkg / pacman，请先手动安装 nftables")
-	}
-	if steps[0].Name == "apt-get" {
-		restore := suppressServiceStart()
-		defer restore()
-	}
-	for _, step := range steps {
-		if _, err := runCmdEnv(nftInstallTimeout, step.Env, step.Name, step.Args...); err != nil {
-			return fmt.Errorf("安装或更新 nftables 失败: %v", err)
-		}
-	}
-	if !hadNft && !wasActive && !wasEnabled {
-		disableNftablesService()
-	}
-	if !lookPath("nft") {
-		return fmt.Errorf("已尝试安装 nftables，但仍找不到 nft 命令")
-	}
-	return nil
+	return runNftablesInstallLocked(wasActive, wasEnabled)
 }
 
 func nftablesServiceState() (active, enabled bool) {
@@ -243,7 +226,7 @@ func firstPackageManager() string {
 	return ""
 }
 
-func enableProtectionRuntimeLocked(state *persistedProtection, restore bool) error {
+func enableProtectionRuntimeLocked(state *persistedProtection) error {
 	if !lookPath("nft") || !privileged() {
 		return fmt.Errorf("nft 运行时不可用")
 	}
@@ -255,7 +238,6 @@ func enableProtectionRuntimeLocked(state *persistedProtection, restore bool) err
 		return fmt.Errorf("提交防护表失败: %v", err)
 	}
 	_ = persistProtectionBootLocked()
-	_ = restore
 	return nil
 }
 
@@ -335,7 +317,7 @@ func syncProtectionBansLocked(state *persistedProtection) error {
 		_ = saveProtection(state)
 	}
 	if !protectionTableLive() {
-		if err := enableProtectionRuntimeLocked(state, true); err != nil {
+		if err := enableProtectionRuntimeLocked(state); err != nil {
 			return err
 		}
 	}
@@ -349,9 +331,14 @@ func syncProtectionBansLocked(state *persistedProtection) error {
 		if _, ok := desired[ip]; ok {
 			continue
 		}
-		set := protectionSetV4
-		if v2.ProtectionIPFamily(ip) == "v6" {
+		var set string
+		switch v2.ProtectionIPFamily(ip) {
+		case "v4":
+			set = protectionSetV4
+		case "v6":
 			set = protectionSetV6
+		default:
+			continue
 		}
 		b.WriteString("delete element inet " + protectionNftTable + " " + set + " { " + ip + " }\n")
 	}
@@ -364,9 +351,14 @@ func syncProtectionBansLocked(state *persistedProtection) error {
 		if exists && !timeoutNeedsUpdate(liveSec, sec) {
 			continue
 		}
-		set := protectionSetV4
-		if v2.ProtectionIPFamily(ip) == "v6" {
+		var set string
+		switch v2.ProtectionIPFamily(ip) {
+		case "v4":
+			set = protectionSetV4
+		case "v6":
 			set = protectionSetV6
+		default:
+			continue
 		}
 		if exists {
 			b.WriteString("delete element inet " + protectionNftTable + " " + set + " { " + ip + " }\n")
@@ -408,33 +400,6 @@ func liveProtectionSetTimeouts() (map[string]int, bool) {
 		}
 	}
 	return out, listed
-}
-
-func addProtectionElement(ip string, timeout time.Duration) error {
-	sec := protectionNftTimeoutSec(timeout)
-	if sec == 0 {
-		return nil
-	}
-	set := protectionSetV4
-	if v2.ProtectionIPFamily(ip) == "v6" {
-		set = protectionSetV6
-	}
-	elem := fmt.Sprintf("{ %s }", ip)
-	if sec > 0 {
-		elem = fmt.Sprintf("{ %s timeout %ds }", ip, sec)
-	}
-	_, _ = runCmd(cmdTimeout, "nft", "delete", "element", "inet", protectionNftTable, set, "{ "+ip+" }")
-	_, err := runCmd(cmdTimeout, "nft", "add", "element", "inet", protectionNftTable, set, elem)
-	return err
-}
-
-func deleteProtectionElement(ip string) error {
-	set := protectionSetV4
-	if v2.ProtectionIPFamily(ip) == "v6" {
-		set = protectionSetV6
-	}
-	_, err := runCmd(cmdTimeout, "nft", "delete", "element", "inet", protectionNftTable, set, "{ "+ip+" }")
-	return err
 }
 
 func protectionTableScript(state *persistedProtection) string {
@@ -590,12 +555,17 @@ func protectionWhitelistIPs(state *persistedProtection, family string) []string 
 	if state == nil {
 		return nil
 	}
+	seen := make(map[string]struct{}, len(state.Config.Whitelist))
 	var out []string
 	for _, item := range state.Config.Whitelist {
 		ip, ok := v2.NormalizeProtectionIP(item)
 		if !ok || v2.ProtectionIPFamily(ip) != family {
 			continue
 		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
 		out = append(out, ip)
 	}
 	return out
@@ -619,16 +589,22 @@ func protectionDestMatch(bind string) (v4, v6 string) {
 func sanitizeNftName(id string) string {
 	var b strings.Builder
 	for _, r := range id {
+		if b.Len() >= 24 {
+			break
+		}
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
 			b.WriteRune(r)
 		} else {
 			b.WriteByte('_')
 		}
 	}
-	if b.Len() == 0 {
-		return "p"
+	prefix := b.String()
+	if prefix == "" {
+		prefix = "p"
 	}
-	return b.String()
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	return fmt.Sprintf("%s_%08x", prefix, h.Sum32())
 }
 
 func protectionReloadSafe() bool {

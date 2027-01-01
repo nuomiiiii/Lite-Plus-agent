@@ -41,6 +41,8 @@ func detachPlusFromForeignInet() {
 		for _, handle := range nftPlusCommentHandles(listed) {
 			_, _ = runCmd(cmdTimeout, "nft", "delete", "rule", hook.Family, hook.Table, hook.Chain, "handle", handle)
 		}
+		_, _ = runCmd(cmdTimeout, "nft", "flush", "chain", hook.Family, hook.Table, plusIptablesChain)
+		_, _ = runCmd(cmdTimeout, "nft", "delete", "chain", hook.Family, hook.Table, plusIptablesChain)
 	}
 }
 
@@ -85,34 +87,6 @@ func ensureNftPlusHead(hook nftInputHook) error {
 	}
 	_, err := runCmd(cmdTimeout, "nft", "insert", "rule", hook.Family, hook.Table, hook.Chain, "jump", plusIptablesChain)
 	return err
-}
-
-func nftBaseAllowTokens(intent v2.FirewallIntent, holes []v2.FirewallHole) [][]string {
-	var out [][]string
-	add := func(rule v2.FirewallRule) {
-		if rule.Action != v2.FirewallActionAllow {
-			return
-		}
-		eachStackedRule(rule, func(next v2.FirewallRule) {
-			out = append(out, nftRuleTokens(next))
-		})
-	}
-	for _, rule := range enabledRules(intent) {
-		add(rule)
-	}
-	if intent.DefaultDeny4 || intent.DefaultDeny6 {
-		for _, hole := range liveHoles(intent, holes) {
-			add(v2.FirewallRule{
-				Action:   v2.FirewallActionAllow,
-				Protocol: hole.Protocol,
-				Port:     hole.Port,
-				Stack:    hole.Stack,
-				Comment:  hole.Comment,
-			})
-		}
-		eachKeepRule(intent, add)
-	}
-	return out
 }
 
 func nftPersistWantsBaseAllows() bool {

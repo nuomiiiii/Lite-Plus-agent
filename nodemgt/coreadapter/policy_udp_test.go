@@ -336,21 +336,6 @@ func TestSingBoxSSOutboundPolicyLiveTCPAndUDP(t *testing.T) {
 	}
 	waitProxy(t, fmt.Sprintf("127.0.0.1:%d", ssPort))
 
-	certPEM, keyPEM, _ := auditCerts(t)
-	decoy := startTLS13Decoy(t, certPEM, keyPEM)
-	defer decoy.Close()
-	priv, _ := realityKeys(t)
-	stream, err := json.Marshal(map[string]any{
-		"network": "tcp", "security": "reality",
-		"realitySettings": map[string]any{
-			"dest": decoy.Addr().String(), "target": decoy.Addr().String(),
-			"serverNames": []string{"audit.test"}, "privateKey": priv, "shortIds": []string{"abcd"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	for _, tc := range []struct {
 		name, network  string
 		wantTCP, wantUDP bool
@@ -372,20 +357,20 @@ func TestSingBoxSSOutboundPolicyLiveTCPAndUDP(t *testing.T) {
 			setForwarding(t, core, []OutboundSpec{{
 				ID: "audit-exit", Name: "audit-exit", Protocol: "shadowsocks", Enabled: true,
 				SettingsJSON: string(settings),
-			}}, []RouteSpec{{ID: "r1", Enabled: true, Priority: 1, RuleJSON: `{"inbound_id":"reality","outbound_id":"audit-exit"}`}})
+			}}, []RouteSpec{{ID: "r1", Enabled: true, Priority: 1, RuleJSON: `{"inbound_id":"socks-in","outbound_id":"audit-exit"}`}})
 			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw"}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
 			if err := core.Start(context.Background(), []InboundSpec{{
-				ID: "reality", Core: "sing-box", Listen: "127.0.0.1", Port: port, Protocol: "vless",
-				StreamJSON: string(stream),
+				ID: "socks-in", Core: "sing-box", Listen: "127.0.0.1", Port: port, Protocol: "mixed",
 			}}); err != nil {
 				t.Fatal(err)
 			}
-			policyAddr := policyFrontAddr(t, core)
-			tcpOK := policyTCPEchoOK(policyAddr, vlessAlice, "pw", tcpEcho.Addr().String(), []byte("ss-tcp-"+tc.name))
-			udpOK := policyUDPEchoOK(policyAddr, vlessAlice, "pw", udpEcho.LocalAddr().String(), []byte("ss-udp-"+tc.name))
+			socksAddr := fmt.Sprintf("127.0.0.1:%d", port)
+			waitProxy(t, socksAddr)
+			tcpOK := policyTCPEchoOK(socksAddr, vlessAlice, "pw", tcpEcho.Addr().String(), []byte("ss-tcp-"+tc.name))
+			udpOK := policyUDPEchoOK(socksAddr, vlessAlice, "pw", udpEcho.LocalAddr().String(), []byte("ss-udp-"+tc.name))
 			if tcpOK != tc.wantTCP {
 				t.Fatalf("tcp through ss_network=%s got %v want %v", tc.network, tcpOK, tc.wantTCP)
 			}

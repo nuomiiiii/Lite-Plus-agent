@@ -137,13 +137,14 @@ func sshdIdent(ident string) bool {
 }
 
 func sshAuthFailure(msg string) (kind, user, ip string) {
-	lower := strings.ToLower(msg)
+	lower := strings.ToLower(strings.TrimSpace(msg))
 	switch {
-	case strings.Contains(lower, "failed password"):
+	case strings.HasPrefix(lower, "failed password for "):
 		kind = "password"
-	case strings.Contains(lower, "failed keyboard-interactive"):
+	case strings.HasPrefix(lower, "failed keyboard-interactive") && strings.Contains(lower, " for "):
 		kind = "keyboard-interactive"
-	case strings.Contains(lower, "maximum authentication attempts exceeded"):
+	case strings.HasPrefix(lower, "maximum authentication attempts exceeded for "),
+		strings.HasPrefix(lower, "error: maximum authentication attempts exceeded for "):
 		kind = "max-attempts"
 	default:
 		return "", "", ""
@@ -156,17 +157,59 @@ func sshAuthFailure(msg string) (kind, user, ip string) {
 	return kind, user, ip
 }
 
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func indexFoldASCII(s, sub string) int {
+	if len(sub) == 0 {
+		return 0
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if asciiEqualFold(s[i:i+len(sub)], sub) {
+			return i
+		}
+	}
+	return -1
+}
+
+func lastIndexFoldASCII(s, sub string) int {
+	if len(sub) == 0 {
+		return len(s)
+	}
+	for i := len(s) - len(sub); i >= 0; i-- {
+		if asciiEqualFold(s[i:i+len(sub)], sub) {
+			return i
+		}
+	}
+	return -1
+}
+
 func sshAuthUser(msg string) string {
-	lower := strings.ToLower(msg)
 	const invalid = "invalid user "
-	if i := strings.Index(lower, invalid); i >= 0 {
+	if i := indexFoldASCII(msg, invalid); i >= 0 {
 		return firstToken(msg[i+len(invalid):])
 	}
 	const forMark = " for "
-	if i := strings.Index(lower, forMark); i >= 0 {
+	if i := indexFoldASCII(msg, forMark); i >= 0 {
 		rest := strings.TrimSpace(msg[i+len(forMark):])
-		if strings.HasPrefix(strings.ToLower(rest), "invalid user ") {
-			return firstToken(rest[len("invalid user "):])
+		if len(rest) >= len(invalid) && asciiEqualFold(rest[:len(invalid)], invalid) {
+			return firstToken(rest[len(invalid):])
 		}
 		tok := firstToken(rest)
 		if tok != "" && tok != "from" {
@@ -177,14 +220,44 @@ func sshAuthUser(msg string) string {
 }
 
 func sshAuthIP(msg string) string {
-	lower := strings.ToLower(msg)
-	if i := strings.Index(lower, " rhost="); i >= 0 {
-		return firstIPToken(msg[i+len(" rhost="):])
+	trimmed := strings.TrimSpace(msg)
+	const preauth = " [preauth]"
+	if len(trimmed) >= len(preauth) && asciiEqualFold(trimmed[len(trimmed)-len(preauth):], preauth) {
+		trimmed = strings.TrimSpace(trimmed[:len(trimmed)-len(preauth)])
 	}
-	if i := strings.Index(lower, " from "); i >= 0 {
-		return firstIPToken(msg[i+len(" from "):])
+	const ssh2 = " ssh2"
+	if len(trimmed) < len(ssh2) || !asciiEqualFold(trimmed[len(trimmed)-len(ssh2):], ssh2) {
+		return ""
 	}
-	return ""
+	trimmed = strings.TrimSpace(trimmed[:len(trimmed)-len(ssh2)])
+	return sshFromPortIP(trimmed)
+}
+
+func sshFromPortIP(msg string) string {
+	i := lastIndexFoldASCII(msg, " from ")
+	if i < 0 {
+		return ""
+	}
+	after := strings.TrimSpace(msg[i+len(" from "):])
+	fields := strings.Fields(after)
+	if len(fields) != 3 || !strings.EqualFold(fields[1], "port") || !validSSHPortToken(fields[2]) {
+		return ""
+	}
+	return firstIPToken(fields[0])
+}
+
+func validSSHPortToken(s string) bool {
+	if s == "" || len(s) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n >= 1 && n <= 65535
 }
 
 func firstToken(raw string) string {

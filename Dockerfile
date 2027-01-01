@@ -10,9 +10,9 @@ COPY Lite-Plus-agent-${TARGETOS}-${TARGETARCH} /app/Lite-Plus-agent
 
 RUN chmod +x /app/Lite-Plus-agent
 
-# Plus marker is Lite-Plus-agent. Keep older markers so upgraded
-# containers still skip binary self-update and layout relocate.
-RUN touch /.lite-plus-agent-container /.lite-agent-container /.komari-agent-container
+# Plus marker is Lite-Plus-agent. Keep Lite marker so upgraded
+# containers still skip binary self-update.
+RUN touch /.lite-plus-agent-container /.lite-agent-container
 
 ENV GODEBUG=disablethp=1
 

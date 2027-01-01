@@ -46,7 +46,7 @@ foreach ($goos in $osList) {
         $env:GOARCH = $goarch
         $env:CGO_ENABLED = '0'
 
-        & go build -tags with_quic,with_utls -trimpath -ldflags "-s -w -X github.com/nuomiiiii/lite-agent/update.CurrentVersion=$version -X github.com/nuomiiiii/lite-agent/update.Repo=nuomiiiii/Lite-Plus-agent -X github.com/sagernet/sing-box/constant.Version=1.14.3" -o "$outPath"
+        & go build -tags with_quic,with_utls -trimpath -ldflags "-s -w -X github.com/nuomiiiii/lite-agent/update.CurrentVersion=$version -X github.com/nuomiiiii/lite-agent/update.Repo=nuomiiiii/Lite-Plus-agent -X github.com/sagernet/sing-box/constant.Version=1.14.13" -o "$outPath"
         if ($LASTEXITCODE -ne 0) {
             Write-Host "Failed to build for $goos/$goarch" -ForegroundColor $Red
             $failedBuilds += "$goos/$goarch"

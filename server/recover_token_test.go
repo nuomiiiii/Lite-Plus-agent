@@ -26,16 +26,26 @@ func TestSetTaskLogDoesNotStartRecoveryBeforeToken(t *testing.T) {
 	}
 
 	originalToken := flags.Token
+	originalTokenFn := recoveryTokenFn
 	originalSleep := recoverMinSleep
 	originalReconnect := flags.ReconnectInterval
+	var tokenValue atomic.Value
+	tokenValue.Store("")
 	flags.Token = ""
 	flags.ReconnectInterval = 0
 	recoverMinSleep = 20 * time.Millisecond
+	recoveryTokenFn = func() string {
+		if v, ok := tokenValue.Load().(string); ok {
+			return v
+		}
+		return ""
+	}
 	t.Cleanup(func() {
+		resetTaskRecoveryForTest()
+		recoveryTokenFn = originalTokenFn
 		flags.Token = originalToken
 		flags.ReconnectInterval = originalReconnect
 		recoverMinSleep = originalSleep
-		resetTaskRecoveryForTest()
 		execLog = nil
 	})
 
@@ -58,7 +68,7 @@ func TestSetTaskLogDoesNotStartRecoveryBeforeToken(t *testing.T) {
 		t.Fatal("recovery uploaded before Token was set")
 	}
 
-	flags.Token = "ready-token"
+	tokenValue.Store("ready-token")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if uploads.Load() > 0 {

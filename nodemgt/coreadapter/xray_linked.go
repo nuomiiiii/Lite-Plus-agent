@@ -87,14 +87,38 @@ func (c *xrayCore) LiveInbounds() bool {
 func (c *xrayCore) Start(_ context.Context, inbounds []InboundSpec) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	prev := c.inbounds
+	prevIn := c.inbounds
+	prevDenied := cloneDeniedSet(c.denied)
+	if c.denied == nil {
+		c.denied = map[string]struct{}{}
+	}
+	for _, u := range c.users {
+		if userLive(u) {
+			delete(c.denied, u.ID)
+		}
+	}
 	c.inbounds = coreInbounds("xray", inbounds)
-	c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
 	if err := c.applyIfChangedLocked(); err != nil {
-		c.inbounds = prev
+		c.denied = prevDenied
+		c.users = append([]UserSpec(nil), c.lastUsers...)
+		c.outbounds = append([]OutboundSpec(nil), c.lastOut...)
+		c.routes = append([]RouteSpec(nil), c.lastRoutes...)
 		c.reverse = slices.Clone(c.lastReverse)
 		c.dohServers = slices.Clone(c.lastDoHServers)
-		c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+		c.dialStack = c.lastDialStack
+		c.policy.setDialStack(c.dialStack)
+		if c.inst != nil {
+			c.inbounds = append([]InboundSpec(nil), c.lastIn...)
+			c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+		} else {
+			c.inbounds = prevIn
+			if len(c.lastUsers) > 0 || len(c.lastIn) > 0 {
+				c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+			} else {
+				c.policy.sync(nil, c.denied)
+				c.policy.resyncPeers()
+			}
+		}
 		return err
 	}
 	return nil
@@ -111,10 +135,14 @@ func (c *xrayCore) Stop() error {
 func (c *xrayCore) StageUsers(users []UserSpec) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.stageUsersLocked(users)
+	c.users = append([]UserSpec(nil), users...)
 }
 
-func (c *xrayCore) stageUsersLocked(users []UserSpec) {
+func (c *xrayCore) ApplyUsers(users []UserSpec) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prevUsers := c.users
+	prevDenied := cloneDeniedSet(c.denied)
 	c.users = append([]UserSpec(nil), users...)
 	if c.denied == nil {
 		c.denied = map[string]struct{}{}
@@ -129,13 +157,13 @@ func (c *xrayCore) stageUsersLocked(users []UserSpec) {
 		check = c.lastIn
 	}
 	c.policy.sync(liveUsers(c.users, c.denied, check), c.denied)
-}
-
-func (c *xrayCore) ApplyUsers(users []UserSpec) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.stageUsersLocked(users)
-	return c.applyIfChangedLocked()
+	if err := c.applyIfChangedLocked(); err != nil {
+		c.users = prevUsers
+		c.denied = prevDenied
+		c.policy.sync(liveUsers(c.users, c.denied, check), c.denied)
+		return err
+	}
+	return nil
 }
 
 func (c *xrayCore) CloseUserSessions(userID string) error {
@@ -195,6 +223,8 @@ func (c *xrayCore) ClearUserIPs(userID string) {
 	}
 }
 
+const presenceFresh = 45 * time.Second
+
 func (c *xrayCore) TakeSnapshots() []Snapshot {
 	return c.policy.snapshots()
 }
@@ -205,6 +235,10 @@ func (c *xrayCore) AcknowledgeUsage() {
 
 func (c *xrayCore) AcknowledgeUsageItem(userID string, maxBytes int64) int64 {
 	return c.policy.ackUser(userID, maxBytes)
+}
+
+func (c *xrayCore) DiscardUserUsage(userID string) {
+	c.policy.discardUser(userID)
 }
 
 func (c *xrayCore) Presence() []Presence {
@@ -290,7 +324,6 @@ func (c *xrayCore) matchesBuiltTopologyLocked(nextUsers []UserSpec) bool {
 	for _, in := range c.inbounds {
 		if identityFront(in, c.builtUsers) != identityFront(in, nextLive) ||
 			coreOwnedTLS(in, c.builtUsers) != coreOwnedTLS(in, nextLive) ||
-			policyExitNeeded(in, c.builtUsers, true) != policyExitNeeded(in, nextLive, true) ||
 			c.inboundActiveLocked(in, c.builtUsers) != c.inboundActiveLocked(in, nextLive) {
 			return false
 		}
@@ -306,7 +339,9 @@ func (c *xrayCore) applyIfChangedLocked() error {
 		c.dialStack == c.lastDialStack &&
 		slices.Equal(c.dohServers, c.lastDoHServers) &&
 		c.matchesBuiltTopologyLocked(nextUsers) {
-		if c.inst == nil && len(c.inbounds) == 0 {
+		if c.inst != nil {
+			c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+		} else if len(c.inbounds) == 0 {
 			c.rememberGood()
 		}
 		return nil
@@ -340,8 +375,7 @@ func (c *xrayCore) tryDynamicUserSyncLocked(nextUsers []UserSpec) bool {
 		}
 		seenKeys[specKey] = struct{}{}
 		if identityFront(in, builtLive) != identityFront(in, nextLive) ||
-			coreOwnedTLS(in, builtLive) != coreOwnedTLS(in, nextLive) ||
-			policyExitNeeded(in, builtLive, true) != policyExitNeeded(in, nextLive, true) {
+			coreOwnedTLS(in, builtLive) != coreOwnedTLS(in, nextLive) {
 			return false
 		}
 		wasActive := c.inboundActiveLocked(in, builtLive)
@@ -396,8 +430,10 @@ func (c *xrayCore) stopLocked() error {
 	if c.inst == nil {
 		return nil
 	}
-	err := c.inst.Close()
+	inst := c.inst
 	c.inst = nil
+	err := inst.Close()
+	clearXraySystemDialer(inst)
 	return err
 }
 
@@ -429,13 +465,15 @@ func (c *xrayCore) restartLocked() error {
 		c.rememberGood()
 		return nil
 	}
+	c.policy.sync(live, c.denied)
+	c.policy.setDialStack(c.dialStack)
+	releasePreReg := preRegisterFrontLoopbackPorts(fronts)
+	defer releasePreReg()
 	if err := c.startInstanceLocked(raw); err != nil {
 		c.restoreLastGood()
 		return err
 	}
 	c.builtUsers = append([]UserSpec(nil), live...)
-	c.policy.sync(live, c.denied)
-	c.policy.setDialStack(c.dialStack)
 	started, err := startPolicyFronts(c.policy, fronts)
 	if err != nil {
 		_ = c.stopLocked()
@@ -473,6 +511,10 @@ func (c *xrayCore) restoreLastGood() {
 		c.policy.setDialStack(c.dialStack)
 		return
 	}
+	c.policy.sync(live, c.denied)
+	c.policy.setDialStack(c.dialStack)
+	releasePreReg := preRegisterFrontLoopbackPorts(fronts)
+	defer releasePreReg()
 	if err := c.startInstanceLocked(raw); err != nil {
 		c.dohServers = attemptedDoH
 		c.dialStack = attempted
@@ -480,12 +522,15 @@ func (c *xrayCore) restoreLastGood() {
 		return
 	}
 	c.builtUsers = append([]UserSpec(nil), live...)
-	c.policy.sync(live, c.denied)
-	c.policy.setDialStack(c.dialStack)
 	started, ferr := startPolicyFronts(c.policy, fronts)
-	if ferr == nil {
-		c.fronts = started
+	if ferr != nil {
+		_ = c.stopLocked()
+		c.dohServers = attemptedDoH
+		c.dialStack = attempted
+		c.policy.setDialStack(c.dialStack)
+		return
 	}
+	c.fronts = started
 	c.inbounds = append([]InboundSpec(nil), c.lastIn...)
 }
 
@@ -495,13 +540,18 @@ func (c *xrayCore) configJSON() ([]byte, error) {
 }
 
 func reserveLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
+	for i := 0; i < 16; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		if !isInternalLoopbackPort(port) {
+			return port, nil
+		}
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port, nil
+	return 0, fmt.Errorf("failed to reserve unused loopback port")
 }
 
 func (c *xrayCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outbounds []OutboundSpec, routes []RouteSpec) ([]byte, int, []frontSpec, error) {
@@ -511,10 +561,10 @@ func (c *xrayCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outboun
 func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSpec, outbounds []OutboundSpec, routes []RouteSpec, reverse []v2.ReverseForward) ([]byte, int, []frontSpec, error) {
 	var items []map[string]any
 	var fronts []frontSpec
-	var policyTags []string
 	var skipIP []string
 	var meterTags []string
 	var loopUsers []string
+	var internalPorts []int
 	listenTags := map[string][]string{}
 	builtTags := map[string][]string{}
 	for i, in := range inbounds {
@@ -549,8 +599,9 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 		}
 		public := coreOwnedTLS(in, users) || udpInbound(proto)
 		isIdentity := !public && identityFront(in, users)
+		preserveIdentity := isIdentity && inboundHasUserRoutes(routes, in.ID)
 		var loopUser, loopPass, loopUUID string
-		if isIdentity {
+		if isIdentity && !preserveIdentity {
 			var err error
 			switch proto {
 			case "vless":
@@ -582,6 +633,7 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 			}
 			listenHosts = []string{"127.0.0.1"}
 			listenPort = internalPort
+			internalPorts = append(internalPorts, internalPort)
 		}
 		item := map[string]any{}
 		if sniff := xraySniffing(in); sniff != nil {
@@ -608,8 +660,8 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 			if len(coreClients) == 0 {
 				continue
 			}
-			if loopUUID != "" {
-				coreClients = append(coreClients, map[string]string{"id": loopUUID})
+			if isIdentity && !preserveIdentity && loopUUID != "" {
+				coreClients = []any{map[string]string{"id": loopUUID}}
 			}
 			item["protocol"] = "vless"
 			item["settings"] = map[string]any{"clients": coreClients, "decryption": "none"}
@@ -643,11 +695,11 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 			for _, u := range granted {
 				httpAccounts = append(httpAccounts, proxyAccounts(u)...)
 			}
-			if len(httpAccounts) == 0 && !inboundAllowTransparent(in) {
+			if len(httpAccounts) == 0 && (isIdentity || !inboundAllowTransparent(in)) {
 				continue
 			}
-			if loopUser != "" {
-				httpAccounts = append(httpAccounts, map[string]string{"user": loopUser, "pass": loopPass})
+			if isIdentity && !preserveIdentity && loopUser != "" {
+				httpAccounts = []map[string]string{{"user": loopUser, "pass": loopPass}}
 			}
 			item["protocol"] = "http"
 			httpSettings := map[string]any{"accounts": httpAccounts}
@@ -660,8 +712,8 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 				continue
 			}
 			coreAccounts := accounts
-			if loopUser != "" {
-				coreAccounts = append(append([]map[string]string(nil), accounts...), map[string]string{"user": loopUser, "pass": loopPass})
+			if isIdentity && !preserveIdentity && loopUser != "" {
+				coreAccounts = []map[string]string{{"user": loopUser, "pass": loopPass}}
 			}
 			item["protocol"] = "socks"
 			item["settings"] = map[string]any{"auth": "password", "accounts": coreAccounts, "udp": false}
@@ -671,9 +723,13 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 		if proto == "shadowsocks" {
 			prevCount := len(items)
 			var err error
-			items, meterTags, fronts, err = appendXrayShadowsocks(in, tag, item, users, listenTags, items, meterTags, fronts)
+			var ssPort int
+			items, meterTags, fronts, ssPort, err = appendXrayShadowsocks(in, tag, item, users, listenTags, items, meterTags, fronts)
 			if err != nil {
 				return nil, 0, nil, err
+			}
+			if ssPort > 0 {
+				internalPorts = append(internalPorts, ssPort)
 			}
 			for _, added := range items[prevCount:] {
 				if t, _ := added["tag"].(string); t != "" {
@@ -710,9 +766,6 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 			} else {
 				meterTags = append(meterTags, useTag)
 			}
-			if policyExitNeeded(in, users, true) {
-				policyTags = append(policyTags, useTag)
-			}
 		}
 		if !public {
 			inFronts := inboundPublicFronts(
@@ -723,40 +776,17 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 				true,
 			)
 			if isIdentity {
-				inFronts = withFrontLoopbackAuth(
-					inFronts,
-					loopUser,
-					loopPass,
-					loopUUID,
-					builtLoginMapFromAccounts(accounts, "user", "pass"),
-					builtUUIDSetFromClients(liveClients, "id"),
-				)
-				if inboundHasUserRoutes(routes, in.ID) {
+				inFronts = withFrontLoopbackAuth(inFronts, loopUser, loopPass, loopUUID)
+				if preserveIdentity {
 					inFronts = withFrontPreserveIdentity(inFronts, true)
 				}
 			}
 			fronts = append(fronts, inFronts...)
 		}
 	}
-	obs := xrayOutbounds(outbounds)
+	allInternalPorts := snapshotInternalLoopbackPorts(internalPorts...)
+	obs := xrayOutbounds(outbounds, allInternalPorts)
 	rules := xrayRouteRules(routes, outbounds, listenTags, inbounds, users)
-	if len(policyTags) > 0 {
-		var extra []frontSpec
-		var coreIn []map[string]any
-		var err error
-		obs, rules, extra, coreIn, err = attachPolicyExit(obs, rules, users, policyTags, true, outbounds)
-		if err != nil {
-			return nil, 0, nil, err
-		}
-		for _, ci := range coreIn {
-			if t, _ := ci["tag"].(string); t != "" {
-				skipIP = append(skipIP, t)
-			}
-		}
-		loopUsers = append(loopUsers, loopUsersFromCoreIn(coreIn)...)
-		items = append(items, coreIn...)
-		fronts = append(fronts, extra...)
-	}
 	applyXrayDialStack(obs, c.dialStack)
 	reverseOut, reverseRules, err := xrayReverseForwarding(reverse, listenTags, c.dialStack)
 	if err != nil {
@@ -765,6 +795,13 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 	obs = append(obs, reverseOut...)
 	rules = mergeXrayReverseRules(reverse, listenTags, reverseRules, rules)
 	c.lastInboundTags = builtTags
+	tagToIn := make(map[string]string, len(items))
+	for inID, tags := range listenTags {
+		for _, t := range tags {
+			tagToIn[t] = inID
+		}
+	}
+	c.policy.setInboundTags(tagToIn)
 	c.policy.setLoopUsers(loopUsers)
 	c.policy.setSkipCoreIP(skipIP)
 	c.policy.setMeterCore(meterTags)
@@ -773,9 +810,8 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 		"stats": map[string]any{},
 		"policy": map[string]any{
 			"levels": map[string]any{
-				"0": map[string]any{"statsUserUplink": true, "statsUserDownlink": true, "statsUserOnline": true},
+				"0": map[string]any{"statsUserOnline": true},
 			},
-			"system": map[string]any{"statsInboundUplink": true, "statsInboundDownlink": true},
 		},
 		"inbounds":  items,
 		"outbounds": obs,
@@ -806,7 +842,7 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 				"protocol": "freedom",
 				"settings": map[string]any{
 					"domainStrategy": "AsIs",
-					"finalRules":     []map[string]any{{"action": "allow"}},
+					"finalRules":     xrayFreedomFinalRules(allInternalPorts),
 				},
 			})
 			rules = append(rules, map[string]any{
@@ -815,6 +851,13 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 		}
 	}
 	balancers, observatory := xrayBalancers(outbounds)
+	if len(items) > 0 {
+		rules = append([]map[string]any{{
+			"type":        "field",
+			"domain":      imdsBlockedDomains,
+			"outboundTag": "block",
+		}}, rules...)
+	}
 	if len(rules) > 0 || len(balancers) > 0 {
 		routing := map[string]any{"domainStrategy": "AsIs"}
 		if len(rules) > 0 {
@@ -837,7 +880,7 @@ func (c *xrayCore) buildConfigWithReverse(users []UserSpec, inbounds []InboundSp
 // xray-core SS 2022 CopyConn never closes the public TCP socket, which left
 // inbound connections in CLOSE-WAIT; the splice front half-closes and reaps
 // them. UDP has no CLOSE-WAIT and cannot use PROXY.
-func appendXrayShadowsocks(in InboundSpec, tag string, item map[string]any, users []UserSpec, listenTags map[string][]string, items []map[string]any, meterTags []string, fronts []frontSpec) ([]map[string]any, []string, []frontSpec, error) {
+func appendXrayShadowsocks(in InboundSpec, tag string, item map[string]any, users []UserSpec, listenTags map[string][]string, items []map[string]any, meterTags []string, fronts []frontSpec) ([]map[string]any, []string, []frontSpec, int, error) {
 	record := func(useTag string) {
 		if in.ID != "" {
 			listenTags[in.ID] = append(listenTags[in.ID], useTag)
@@ -845,11 +888,13 @@ func appendXrayShadowsocks(in InboundSpec, tag string, item map[string]any, user
 		meterTags = append(meterTags, useTag)
 	}
 	wantTCP := ssWantsTCP(in)
+	var ssInternalPort int
 	if wantTCP {
 		internalPort, err := reserveLoopbackPort()
 		if err != nil {
-			return items, meterTags, fronts, err
+			return items, meterTags, fronts, 0, err
 		}
+		ssInternalPort = internalPort
 		cloned := withSSNetwork(item, "tcp")
 		cloned["tag"] = tag
 		cloned["listen"] = "127.0.0.1"
@@ -872,7 +917,7 @@ func appendXrayShadowsocks(in InboundSpec, tag string, item map[string]any, user
 		}
 		hosts := publicCoreListenHosts(FrontListenHosts(inboundStack(in), in.Listen), "udp")
 		if len(hosts) == 0 {
-			return items, meterTags, fronts, nil
+			return items, meterTags, fronts, ssInternalPort, nil
 		}
 		for hi, host := range hosts {
 			cloned := withSSNetwork(item, "udp")
@@ -887,7 +932,7 @@ func appendXrayShadowsocks(in InboundSpec, tag string, item map[string]any, user
 			record(useTag)
 		}
 	}
-	return items, meterTags, fronts, nil
+	return items, meterTags, fronts, ssInternalPort, nil
 }
 
 func withSSNetwork(item map[string]any, network string) map[string]any {
@@ -1091,11 +1136,44 @@ func splitCSV(raw string) []string {
 	return out
 }
 
-func xrayOutbounds(rows []OutboundSpec) []map[string]any {
+func xrayFreedomFinalRules(internalPorts []int) []map[string]any {
+	rules := []map[string]any{
+		{"action": "block", "ip": imdsBlockedCIDRs, "blockDelay": 0},
+	}
+	if len(internalPorts) > 0 {
+		parts := make([]string, 0, len(internalPorts))
+		seen := make(map[int]struct{}, len(internalPorts))
+		for _, p := range internalPorts {
+			if p <= 0 {
+				continue
+			}
+			if _, ok := seen[p]; ok {
+				continue
+			}
+			seen[p] = struct{}{}
+			parts = append(parts, fmt.Sprintf("%d", p))
+		}
+		if len(parts) > 0 {
+			rules = append(rules, map[string]any{
+				"action":     "block",
+				"ip":         loopbackBlockedCIDRs,
+				"port":       strings.Join(parts, ","),
+				"blockDelay": 0,
+			})
+		}
+	}
+	return append(rules, map[string]any{"action": "allow"})
+}
+
+func xrayOutbounds(rows []OutboundSpec, internalPorts []int) []map[string]any {
+	finalRules := xrayFreedomFinalRules(internalPorts)
 	direct := map[string]any{
 		"protocol": "freedom",
 		"tag":      "direct",
-		"settings": map[string]any{"finalRules": []map[string]any{{"action": "allow"}}},
+		"settings": map[string]any{
+			"domainStrategy": "UseIP",
+			"finalRules":     finalRules,
+		},
 	}
 	block := map[string]any{
 		"protocol": "blackhole",
@@ -1116,7 +1194,7 @@ func xrayOutbounds(rows []OutboundSpec) []map[string]any {
 			continue
 		}
 		seen[tag] = true
-		item := xrayOutboundItem(row, tag)
+		item := xrayOutboundItem(row, tag, finalRules)
 		if item != nil {
 			out = append(out, item)
 		}
@@ -1124,7 +1202,7 @@ func xrayOutbounds(rows []OutboundSpec) []map[string]any {
 	return out
 }
 
-func xrayOutboundItem(row OutboundSpec, tag string) map[string]any {
+func xrayOutboundItem(row OutboundSpec, tag string, finalRules []map[string]any) map[string]any {
 	var s struct {
 		Address          string `json:"address"`
 		Port             int    `json:"port"`
@@ -1155,8 +1233,11 @@ func xrayOutboundItem(row OutboundSpec, tag string) map[string]any {
 	item := map[string]any{"protocol": proto, "tag": tag}
 	switch proto {
 	case "freedom":
-		settings := map[string]any{"finalRules": []map[string]any{{"action": "allow"}}}
-		if s.DomainStrategy != "" {
+		settings := map[string]any{
+			"domainStrategy": "UseIP",
+			"finalRules":     finalRules,
+		}
+		if s.DomainStrategy != "" && !strings.EqualFold(strings.TrimSpace(s.DomainStrategy), "asis") {
 			settings["domainStrategy"] = s.DomainStrategy
 		}
 		item["settings"] = settings
@@ -1204,7 +1285,7 @@ func xrayOutboundItem(row OutboundSpec, tag string) map[string]any {
 
 func xrayStreamNetwork(transport string) string {
 	switch strings.ToLower(strings.TrimSpace(transport)) {
-	case "tcp", "raw", "ws", "grpc", "httpupgrade", "xhttp", "kcp", "quic", "http":
+	case "tcp", "raw", "ws", "grpc", "httpupgrade", "xhttp", "http":
 		return strings.ToLower(strings.TrimSpace(transport))
 	default:
 		return ""

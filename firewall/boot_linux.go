@@ -31,6 +31,9 @@ func persistBootLocked(eng backend, intent v2.FirewallIntent, holes []v2.Firewal
 		wroteIpt = true
 	case v2.FirewallBackendNFT:
 	default:
+		if protectionWantedLocked() {
+			return persistProtectionOnlyBootLocked()
+		}
 		return clearBootPersist()
 	}
 	if len(hooks) > 0 {
@@ -45,11 +48,7 @@ func persistBootLocked(eng backend, intent v2.FirewallIntent, holes []v2.Firewal
 			_ = os.WriteFile(nftablesDropin, []byte(body+"\n"), 0o644)
 		}
 	} else if eng.name() == v2.FirewallBackendNFT {
-		raw, err := eng.dump()
-		body := strings.TrimSpace(string(raw))
-		if err != nil || body == "" {
-			body = strings.TrimSpace(nftTableScript(intent, holes))
-		}
+		body := strings.TrimSpace(nftTableScript(intent, holes))
 		if body == "" {
 			return clearBootPersist()
 		}
@@ -109,7 +108,7 @@ func applyBootScriptLocked() error {
 	if _, err := os.Stat(path); err != nil {
 		return nil
 	}
-	_, err := runCmd(dumpTimeout, path)
+	_, err := runCmd(dumpTimeout, "/bin/sh", path)
 	return err
 }
 
@@ -142,20 +141,29 @@ func ownedIptablesRestore(raw, chain string) string {
 	return b.String()
 }
 
+func shSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func systemdQuote(s string) string {
+	s = strings.NewReplacer("\r", "", "\n", "", `\`, `\\`, `"`, `\"`, "%", "%%", "$", "$$").Replace(s)
+	return `"` + s + `"`
+}
+
 func firewallBootScript() string {
-	nft := bootPath(bootNftFile)
-	v4 := bootPath(bootIptablesFile)
-	v6 := bootPath(bootIP6tablesFile)
-	hooks := bootPath(bootNftHooksFile)
-	prot := bootPath(protectionBootFile)
+	nft := shSingleQuote(bootPath(bootNftFile))
+	v4 := shSingleQuote(bootPath(bootIptablesFile))
+	v6 := shSingleQuote(bootPath(bootIP6tablesFile))
+	hooks := shSingleQuote(bootPath(bootNftHooksFile))
+	prot := shSingleQuote(bootPath(protectionBootFile))
 	return `#!/bin/sh
-NFT_FILE="` + nft + `"
-HOOKS_FILE="` + hooks + `"
-V4_FILE="` + v4 + `"
-V6_FILE="` + v6 + `"
-PROT_FILE="` + prot + `"
-CHAIN="` + iptablesChain + `"
-TABLE="` + nftTable + `"
+NFT_FILE=` + nft + `
+HOOKS_FILE=` + hooks + `
+V4_FILE=` + v4 + `
+V6_FILE=` + v6 + `
+PROT_FILE=` + prot + `
+CHAIN=` + shSingleQuote(iptablesChain) + `
+TABLE=` + shSingleQuote(nftTable) + `
 load_nft() {
 	nft delete table inet "$TABLE" >/dev/null 2>&1 || true
 	if [ -f "$HOOKS_FILE" ]; then
@@ -221,7 +229,7 @@ After=nftables.service iptables.service ip6tables.service netfilter-persistent.s
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=` + bootPath(bootScriptFile) + `
+ExecStart=/bin/sh ` + systemdQuote(bootPath(bootScriptFile)) + `
 
 [Install]
 WantedBy=multi-user.target

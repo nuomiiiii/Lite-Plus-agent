@@ -105,6 +105,46 @@ func TestParseSSHDInvalidUserAndIPv6(t *testing.T) {
 	}
 }
 
+func TestParseSSHDUsernameInjectionIgnored(t *testing.T) {
+	cases := []string{
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: Failed password for invalid user admin from 198.51.100.99 from 203.0.113.9 port 54321 ssh2`,
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: Failed password for invalid user admin from 198.51.100.99 port 22 from 203.0.113.9 port 54321 ssh2`,
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: Failed password for invalid user rhost=198.51.100.99 from 203.0.113.9 port 54321 ssh2`,
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: Maximum authentication attempts exceeded for invalid user x from 198.51.100.99 port 22 from 203.0.113.9 port 54321 ssh2 [preauth]`,
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: error: maximum authentication attempts exceeded for invalid user x from 198.51.100.99 port 22 from 203.0.113.9 port 54321 ssh2 [preauth]`,
+	}
+	for _, line := range cases {
+		rec, err := ParseLine(v2.ProtectionLogSSHD, line)
+		if err != nil {
+			t.Fatalf("%q: %v", line, err)
+		}
+		if rec.IP != "203.0.113.9" {
+			t.Fatalf("injected username spoofed IP: got %q want 203.0.113.9 for %q", rec.IP, line)
+		}
+	}
+	spoofLines := []string{
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: Received disconnect from 198.51.100.5 port 54321:11: failed password from 203.0.113.9 port 22 ssh2 [preauth]`,
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: Connection closed by invalid user failed password from 203.0.113.9 port 22 ssh2 198.51.100.5 port 54321 [preauth]`,
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: error: PAM: Authentication failure for illegal user failed password from 203.0.113.9 port 22 from 198.51.100.5`,
+		`2026-11-12T12:00:00+00:00 vps sshd[123]: Failed password for root from 203.0.113.9 port 99999 ssh2`,
+	}
+	for _, line := range spoofLines {
+		if rec, err := ParseLine(v2.ProtectionLogSSHD, line); !IsSkip(err) {
+			t.Fatalf("spoofed sshd line must be skipped, got rec=%+v err=%v for %q", rec, err, line)
+		}
+	}
+	// Multi-byte UTF-8 chars whose strings.ToLower expands byte length (e.g. 'İ')
+	// must never shift byte offsets into the IP or panic.
+	utf8Line := `2026-11-12T12:00:00+00:00 vps sshd[123]: Failed password for invalid user ` + strings.Repeat("İ", 40) + ` from 123.0.113.9 port 54321 ssh2`
+	rec, err := ParseLine(v2.ProtectionLogSSHD, utf8Line)
+	if err != nil {
+		t.Fatalf("utf8 sshd line failed: %v", err)
+	}
+	if rec.IP != "123.0.113.9" {
+		t.Fatalf("utf8 byte-shift corrupted IP: got %q want 123.0.113.9", rec.IP)
+	}
+}
+
 func TestParseSSHDSyslogAndSkipsNoise(t *testing.T) {
 	now := time.Now()
 	line := now.Format("Jan 2 15:04:05") + ` host sshd[8]: Failed keyboard-interactive/pam for root from 198.51.100.7 port 1 ssh2`

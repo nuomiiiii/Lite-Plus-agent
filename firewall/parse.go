@@ -4,8 +4,8 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"regexp"
-	"strconv"
 	"strings"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
@@ -158,6 +158,23 @@ func parseUFWStatus(raw, stack string) []v2.FirewallHostRule {
 	return parseUFWStatusApps(raw, stack, nil)
 }
 
+func ufwLineIsV6(line string) bool {
+	body, _, _ := strings.Cut(line, "#")
+	if strings.Contains(body, "(v6)") {
+		return true
+	}
+	for _, field := range strings.Fields(body) {
+		tok := strings.Trim(field, "[](),")
+		if pfx, err := netip.ParsePrefix(tok); err == nil && pfx.Addr().Is6() && !pfx.Addr().Is4In6() {
+			return true
+		}
+		if addr, err := netip.ParseAddr(tok); err == nil && addr.Is6() && !addr.Is4In6() {
+			return true
+		}
+	}
+	return false
+}
+
 func parseUFWStatusApps(raw, stack string, appPorts map[string]string) []v2.FirewallHostRule {
 	var out []v2.FirewallHostRule
 	for _, line := range strings.Split(raw, "\n") {
@@ -165,7 +182,7 @@ func parseUFWStatusApps(raw, stack string, appPorts map[string]string) []v2.Fire
 		if strings.Contains(line, plusCommentMark) {
 			continue
 		}
-		v6 := strings.Contains(line, "(v6)")
+		v6 := ufwLineIsV6(line)
 		if stack == v2.FirewallStackV4 && v6 {
 			continue
 		}
@@ -238,8 +255,17 @@ func parseUfwAppInfo(info string) string {
 
 func ufwFromField(raw string) string {
 	from := strings.TrimSpace(strings.Split(raw, "#")[0])
-	from = strings.TrimSpace(strings.TrimSuffix(from, "(v6)"))
-	from = strings.TrimSpace(strings.TrimSuffix(from, "(log)"))
+	for {
+		prev := from
+		for _, suffix := range []string{"(log-all)", "(log)", "(v6)"} {
+			if len(from) >= len(suffix) && strings.EqualFold(from[len(from)-len(suffix):], suffix) {
+				from = strings.TrimSpace(from[:len(from)-len(suffix)])
+			}
+		}
+		if from == prev {
+			break
+		}
+	}
 	if strings.EqualFold(from, "anywhere") || from == "" {
 		return ""
 	}
@@ -267,12 +293,6 @@ func splitPortProto(to string) (string, string) {
 		}
 		return proto, port
 	}
-	if strings.EqualFold(to, "Anywhere") {
-		return "", ""
-	}
-	if _, err := strconv.Atoi(to); err == nil {
-		return "tcp", to
-	}
 	return "", ""
 }
 
@@ -280,14 +300,7 @@ func validHostPort(port string) bool {
 	if allPorts(port) {
 		return true
 	}
-	from, to, ok := strings.Cut(port, "-")
-	if !ok {
-		_, err := strconv.Atoi(port)
-		return err == nil
-	}
-	start, err1 := strconv.Atoi(from)
-	end, err2 := strconv.Atoi(to)
-	return err1 == nil && err2 == nil && start >= 1 && end >= start && end <= 65535
+	return portSpecOK(port)
 }
 
 func parseNftRuleset(raw string) []v2.FirewallHostRule {
@@ -456,8 +469,7 @@ func nftSimpleLine(line, family, table, chain string) v2.FirewallHostRule {
 	if parts := strings.Fields(lower); len(parts) > 0 {
 		for i, part := range parts {
 			if part == "dport" && i+1 < len(parts) {
-				port = strings.ReplaceAll(parts[i+1], ":", "-")
-				port = strings.TrimSpace(strings.Trim(port, "{}"))
+				port = strings.TrimSpace(strings.Trim(parts[i+1], "{}"))
 				break
 			}
 		}
@@ -562,6 +574,232 @@ func parseWindowsRules(raw string) []v2.FirewallHostRule {
 		out = append(out, rule)
 	}
 	return out
+}
+
+func parseUFWRuleCounts(raw string) (v4, v6 int) {
+	for _, line := range strings.Split(raw, "\n") {
+		trim := strings.TrimSpace(line)
+		if ufwLineRe.FindStringSubmatch(trim) == nil {
+			continue
+		}
+		if ufwLineIsV6(trim) {
+			v6++
+		} else {
+			v4++
+		}
+	}
+	return v4, v6
+}
+
+func ufwOutputInserted(out string) bool {
+	return strings.Contains(strings.ToLower(out), "rule inserted")
+}
+
+func ufwOutputAdded(out string) bool {
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, "rule added") || strings.Contains(lower, "rule inserted")
+}
+
+func canonicalUFWPort(port string) string {
+	port = strings.TrimSpace(port)
+	if allPorts(port) || port == "" {
+		return "*"
+	}
+	norm := strings.ReplaceAll(port, ":", "-")
+	if from, to, ok := strings.Cut(norm, "-"); ok {
+		if from == to {
+			return from
+		}
+		return from + ":" + to
+	}
+	return norm
+}
+
+func canonicalUFWSource(src, stack string) string {
+	src = strings.TrimSpace(src)
+	if src == "" {
+		if stack == v2.FirewallStackV6 {
+			return "::/0"
+		}
+		return "0.0.0.0/0"
+	}
+	if pfx, err := netip.ParsePrefix(src); err == nil {
+		pfx = pfx.Masked()
+		addr := pfx.Addr()
+		bits := pfx.Bits()
+		if addr.Is4In6() && bits >= 96 {
+			addr = addr.Unmap()
+			bits -= 96
+		}
+		if (addr.Is4() && bits == 32) || (addr.Is6() && bits == 128) {
+			return addr.String()
+		}
+		return netip.PrefixFrom(addr, bits).String()
+	}
+	if addr, err := netip.ParseAddr(src); err == nil {
+		return addr.Unmap().String()
+	}
+	return src
+}
+
+func ufwRuleMatchKey(rule v2.FirewallRule) string {
+	return rule.Stack + "|" + rule.Protocol + "|" + canonicalUFWSource(rule.Source, rule.Stack) + "|" + canonicalUFWPort(rule.Port)
+}
+
+type ufwQueuedRule struct {
+	args   []string
+	isDeny bool
+	rule   v2.FirewallRule
+}
+
+type ufwHostEntry struct {
+	action      string
+	proto       string
+	port        string
+	source      string
+	logged      bool
+	ifaceScoped bool
+	plainAllow  bool
+}
+
+func parseUFWHostEntries(raw, stack string) []ufwHostEntry {
+	var out []ufwHostEntry
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, plusCommentMark) {
+			continue
+		}
+		v6 := ufwLineIsV6(line)
+		if stack == v2.FirewallStackV4 && v6 {
+			continue
+		}
+		if stack == v2.FirewallStackV6 && !v6 {
+			continue
+		}
+		match := ufwLineRe.FindStringSubmatch(line)
+		if match == nil {
+			continue
+		}
+		to, action, dir, rawFrom := strings.TrimSpace(match[2]), strings.ToUpper(match[3]), strings.ToUpper(match[4]), match[5]
+		if dir != "IN" {
+			continue
+		}
+		fromNoComment := strings.ToLower(strings.Split(rawFrom, "#")[0])
+		logged := strings.Contains(fromNoComment, "(log)") || strings.Contains(fromNoComment, "(log-all)")
+		ifaceScoped := strings.Contains(strings.ToLower(to), " on ")
+		cleanTo := strings.TrimSpace(strings.TrimSuffix(to, "(v6)"))
+		proto, port := splitPortProto(cleanTo)
+		if proto == "" && port == "" {
+			if strings.EqualFold(cleanTo, "Anywhere") {
+				proto = "any"
+				port = "*"
+			} else if portSpecOK(strings.ReplaceAll(cleanTo, ":", "-")) {
+				proto = "any"
+				port = canonicalUFWPort(cleanTo)
+			}
+		} else {
+			port = canonicalUFWPort(port)
+		}
+		src := canonicalUFWSource(ufwFromField(rawFrom), stack)
+		plainAllow := action == "ALLOW" && !logged && !ifaceScoped && (proto == "tcp" || proto == "udp") && port != ""
+		out = append(out, ufwHostEntry{
+			action:      action,
+			proto:       proto,
+			port:        port,
+			source:      src,
+			logged:      logged,
+			ifaceScoped: ifaceScoped,
+			plainAllow:  plainAllow,
+		})
+	}
+	return out
+}
+
+func ufwEntryTupleCollides(e ufwHostEntry, rule v2.FirewallRule) bool {
+	if e.ifaceScoped || e.port == "" {
+		return false
+	}
+	if e.source != canonicalUFWSource(rule.Source, rule.Stack) {
+		return false
+	}
+	if e.port != canonicalUFWPort(rule.Port) {
+		return false
+	}
+	return e.proto == rule.Protocol || e.proto == "any"
+}
+
+func ufwHostAllowMatches(statusOut, stack string, rule v2.FirewallRule) bool {
+	entries := parseUFWHostEntries(statusOut, stack)
+	for i, e := range entries {
+		if !ufwEntryTupleCollides(e, rule) {
+			continue
+		}
+		if !e.plainAllow {
+			return false
+		}
+		for j := 0; j < i; j++ {
+			if entries[j].action == "DENY" || entries[j].action == "REJECT" || entries[j].action == "LIMIT" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func planUFWFamily(statusOut, stack string, items []ufwQueuedRule, defaultDeny bool) (toInsert []ufwQueuedRule, appendDrop bool, err error) {
+	entries := parseUFWHostEntries(statusOut, stack)
+	matchedHost := make(map[int]bool, len(entries))
+	hadAllowCollision := false
+	toInsert = make([]ufwQueuedRule, 0, len(items))
+	for _, item := range items {
+		collided := false
+		for i, e := range entries {
+			if !ufwEntryTupleCollides(e, item.rule) {
+				continue
+			}
+			collided = true
+			if item.isDeny || !e.plainAllow {
+				return nil, false, fmt.Errorf("ufw 规则 %s/%s 与宿主机已有规则冲突，请先接管或清理宿主机规则", item.rule.Port, item.rule.Protocol)
+			}
+			for j := 0; j < i; j++ {
+				if entries[j].action == "DENY" || entries[j].action == "REJECT" || entries[j].action == "LIMIT" {
+					return nil, false, fmt.Errorf("ufw 放行规则 %s/%s 被宿主机更早的拒绝/限流规则遮蔽，请先接管宿主机规则", item.rule.Port, item.rule.Protocol)
+				}
+			}
+			matchedHost[i] = true
+			hadAllowCollision = true
+			break
+		}
+		if collided {
+			continue
+		}
+		if hadAllowCollision && item.isDeny {
+			return nil, false, fmt.Errorf("ufw 拒绝规则 %s/%s 与已跳过的宿主机放行规则顺序冲突，请先接管宿主机规则", item.rule.Port, item.rule.Protocol)
+		}
+		toInsert = append(toInsert, item)
+	}
+	if !defaultDeny {
+		return toInsert, false, nil
+	}
+	anySrc := canonicalUFWSource("", stack)
+	for _, e := range entries {
+		if !e.ifaceScoped && e.port == "*" && e.source == anySrc && (e.proto == "any" || e.proto == "") {
+			return nil, false, fmt.Errorf("ufw 默认拒绝规则与宿主机已有规则冲突，请先接管或清理宿主机规则")
+		}
+	}
+	if hadAllowCollision {
+		for i, e := range entries {
+			if matchedHost[i] {
+				continue
+			}
+			if e.action == "ALLOW" || e.action == "LIMIT" {
+				return nil, false, fmt.Errorf("ufw 开启默认拒绝时存在未接管的宿主机放行规则，请先接管宿主机规则")
+			}
+		}
+		return toInsert, true, nil
+	}
+	return toInsert, len(entries) == 0, nil
 }
 
 func plusComment(id string) string {

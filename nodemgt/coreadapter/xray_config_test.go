@@ -215,7 +215,7 @@ func TestXrayRealityWithoutVisionSkipsPolicySocks(t *testing.T) {
 	}
 }
 
-func TestSingBoxRealityVisionKeepsPolicySocks(t *testing.T) {
+func TestSingBoxRealityVisionUsesNativeQuotaTracker(t *testing.T) {
 	c := newSingBoxCore()
 	c.users = []UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw"}}
 	c.inbounds = []InboundSpec{{
@@ -231,11 +231,11 @@ func TestSingBoxRealityVisionKeepsPolicySocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	if !strings.Contains(text, `"nodemgt-policy-u1"`) {
-		t.Fatalf("sing-box reality has no vision splice, keep policy SOCKS: %s", text)
+	if strings.Contains(text, `"nodemgt-policy-`) {
+		t.Fatalf("sing-box reality should use native quotaTracker instead of policy SOCKS: %s", text)
 	}
-	if netw := policySocksNetwork(raw, "nodemgt-policy-u1"); netw == "tcp" {
-		t.Fatalf("sing-box policy SOCKS must accept UDP, got network=%q in %s", netw, text)
+	if !c.policy.meterCoreTag("reality") {
+		t.Fatalf("sing-box reality must be metered in-core by quotaTracker")
 	}
 	if !strings.Contains(text, `"flow":"xtls-rprx-vision"`) {
 		t.Fatalf("sing-box reality inbound must copy vision onto users: %s", text)
@@ -375,7 +375,7 @@ func TestXraySocksViaKeepsOriginalChain(t *testing.T) {
 	}
 }
 
-func TestSingBoxSocksViaKeepsPolicyExit(t *testing.T) {
+func TestSingBoxSocksViaRoutesDirectlyWithCoreMeter(t *testing.T) {
 	c := newSingBoxCore()
 	c.users = []UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw"}}
 	c.inbounds = []InboundSpec{{
@@ -394,8 +394,14 @@ func TestSingBoxSocksViaKeepsPolicyExit(t *testing.T) {
 	if strings.Contains(text, `"detour"`) {
 		t.Fatalf("policy set detour on socks outbound: %s", text)
 	}
-	if !strings.Contains(text, `"nodemgt-policy-u1-audit-exit"`) {
-		t.Fatalf("missing policy socks exit in %s", text)
+	if strings.Contains(text, `"nodemgt-policy-`) {
+		t.Fatalf("sing-box reality socks route must not detour through policy SOCKS: %s", text)
+	}
+	if !strings.Contains(text, `"outbound":"audit-exit"`) {
+		t.Fatalf("missing direct audit-exit route in %s", text)
+	}
+	if !c.policy.meterCoreTag("reality") {
+		t.Fatal("reality inbound must be metered in-core")
 	}
 }
 
@@ -505,7 +511,10 @@ func TestSingBoxGRPCMapsOutboundTransport(t *testing.T) {
 	if strings.Contains(text, `"nodemgt-via-`) {
 		t.Fatalf("grpc fell back to cloned outbound: %s", text)
 	}
-	for _, part := range []string{`"nodemgt-policy-u1-audit-exit"`, `"nodemgt-core-audit-exit"`, `"type":"grpc"`, `"service_name":"audit"`} {
+	if strings.Contains(text, `"nodemgt-policy-`) || strings.Contains(text, `"nodemgt-core-`) {
+		t.Fatalf("grpc outbound must route directly without loopback policy socks: %s", text)
+	}
+	for _, part := range []string{`"outbound":"audit-exit"`, `"type":"grpc"`, `"service_name":"audit"`} {
 		if !strings.Contains(text, part) {
 			t.Fatalf("missing %s in %s", part, text)
 		}
@@ -692,17 +701,14 @@ func TestSingBoxSSOutboundPolicyAcceptsUDP(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	if !strings.Contains(text, `"nodemgt-policy-u1-audit-exit"`) {
-		t.Fatalf("missing policy socks for ss outbound: %s", text)
+	if strings.Contains(text, `"nodemgt-policy-`) || strings.Contains(text, `"nodemgt-core-`) {
+		t.Fatalf("ss outbound must route directly without loopback policy socks: %s", text)
 	}
-	if !strings.Contains(text, `"nodemgt-core-audit-exit"`) {
-		t.Fatalf("ss outbound needs core socks inbound: %s", text)
+	if !strings.Contains(text, `"outbound":"audit-exit"`) {
+		t.Fatalf("missing direct route to audit-exit: %s", text)
 	}
-	if netw := policySocksNetwork(raw, "nodemgt-policy-u1-audit-exit"); netw == "tcp" {
-		t.Fatalf("policy SOCKS must accept UDP, got network=%q in %s", netw, text)
-	}
-	if coreNet := singBoxInboundNetwork(raw, "nodemgt-core-audit-exit"); coreNet == "tcp" {
-		t.Fatalf("fallback core inbound must accept UDP, got network=%q in %s", coreNet, text)
+	if !c.policy.meterCoreTag("reality") {
+		t.Fatal("reality inbound must be metered in-core")
 	}
 }
 
@@ -749,7 +755,7 @@ func TestXraySSOutboundDoesNotCopyListenNetworkIntoStream(t *testing.T) {
 	item := xrayOutboundItem(OutboundSpec{
 		Protocol:     "shadowsocks",
 		SettingsJSON: `{"address":"ss.example.com","port":8388,"password":"x","ss_method":"aes-128-gcm","transport":"tcp,udp"}`,
-	}, "ss")
+	}, "ss", nil)
 	if item == nil {
 		t.Fatal("missing ss outbound")
 	}
@@ -803,8 +809,11 @@ func TestSingBoxAnyTLSPolicyConfigParses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), `"auth_user"`) {
-		t.Fatalf("expected auth_user policy rule: %s", raw)
+	if strings.Contains(string(raw), `"nodemgt-policy-`) {
+		t.Fatalf("anytls must use native quotaTracker without loopback policy socks: %s", raw)
+	}
+	if !c.policy.meterCoreTag("anytls") {
+		t.Fatal("anytls inbound must be metered in-core")
 	}
 	ctx := singBoxContext(context.Background())
 	if _, err := singjson.UnmarshalExtendedContext[option.Options](ctx, raw); err != nil {
@@ -1174,15 +1183,20 @@ func TestXrayHTTPInboundSettingsAccounts(t *testing.T) {
 		ID: "http1", Listen: "127.0.0.1", Port: 8080, Protocol: "http",
 		SettingsJSON: `{"accounts":[{"user":"sms","pass":"secret1"}]}`,
 	}}
+	c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+	if _, ok := c.policy.lookupForInbound("http1", "sms", "secret1"); !ok {
+		t.Fatal("policy front must authenticate inbound settings_json http account")
+	}
 	raw, err := c.configJSON()
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	for _, part := range []string{`"protocol":"http"`, `"user":"sms"`, `"pass":"secret1"`} {
-		if !strings.Contains(text, part) {
-			t.Fatalf("missing %s in %s", part, text)
-		}
+	if !strings.Contains(text, `"protocol":"http"`) {
+		t.Fatalf("missing http inbound in %s", text)
+	}
+	if strings.Contains(text, `"pass":"secret1"`) {
+		t.Fatalf("non-routed loopback http inbound must not expose real credentials: %s", text)
 	}
 }
 
@@ -1192,15 +1206,20 @@ func TestXraySOCKSInboundSettingsAccounts(t *testing.T) {
 		ID: "socks1", Listen: "127.0.0.1", Port: 1080, Protocol: "socks",
 		SettingsJSON: `{"accounts":[{"user":"sms","pass":"secret1"}]}`,
 	}}
+	c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+	if _, ok := c.policy.lookupForInbound("socks1", "sms", "secret1"); !ok {
+		t.Fatal("policy front must authenticate inbound settings_json socks account")
+	}
 	raw, err := c.configJSON()
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	for _, part := range []string{`"protocol":"socks"`, `"user":"sms"`, `"pass":"secret1"`} {
-		if !strings.Contains(text, part) {
-			t.Fatalf("missing %s in %s", part, text)
-		}
+	if !strings.Contains(text, `"protocol":"socks"`) {
+		t.Fatalf("missing socks inbound in %s", text)
+	}
+	if strings.Contains(text, `"pass":"secret1"`) {
+		t.Fatalf("non-routed loopback socks inbound must not expose real credentials: %s", text)
 	}
 }
 
@@ -1210,15 +1229,20 @@ func TestSingBoxSOCKSInboundSettingsAccounts(t *testing.T) {
 		ID: "socks1", Listen: "127.0.0.1", Port: 1080, Protocol: "socks",
 		SettingsJSON: `{"accounts":[{"user":"sms","pass":"secret1"}]}`,
 	}}
+	c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+	if _, ok := c.policy.lookupForInbound("socks1", "sms", "secret1"); !ok {
+		t.Fatal("policy front must authenticate inbound settings_json sing-box socks account")
+	}
 	raw, err := c.configJSON()
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	for _, part := range []string{`"type":"socks"`, `"username":"sms"`, `"password":"secret1"`} {
-		if !strings.Contains(text, part) {
-			t.Fatalf("missing %s in %s", part, text)
-		}
+	if !strings.Contains(text, `"type":"socks"`) {
+		t.Fatalf("missing socks inbound in %s", text)
+	}
+	if strings.Contains(text, `"password":"secret1"`) {
+		t.Fatalf("non-routed loopback sing-box socks inbound must not expose real credentials: %s", text)
 	}
 }
 
@@ -1233,13 +1257,17 @@ func TestXrayHTTPInboundAccountSurvivesOtherInboundUsername(t *testing.T) {
 		{ID: "http1", Listen: "127.0.0.1", Port: 8080, Protocol: "http",
 			SettingsJSON: `{"accounts":[{"user":"sms","pass":"secret1"}]}`},
 	}
+	c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+	if _, ok := c.policy.lookupForInbound("http1", "sms", "secret1"); !ok {
+		t.Fatal("http inbound account dropped when other inbound shares username")
+	}
 	raw, err := c.configJSON()
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(raw)
-	if !strings.Contains(text, `"protocol":"http"`) || !strings.Contains(text, `"user":"sms"`) || !strings.Contains(text, `"pass":"secret1"`) {
-		t.Fatalf("http inbound account dropped: %s", text)
+	if !strings.Contains(text, `"protocol":"http"`) {
+		t.Fatalf("http inbound dropped: %s", text)
 	}
 }
 
@@ -1251,6 +1279,15 @@ func TestXrayHTTPConfigUsesUsernameAndUUID(t *testing.T) {
 	c.inbounds = []InboundSpec{{
 		ID: "http1", Listen: "127.0.0.1", Port: 8080, Protocol: "http",
 	}}
+	c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+	for _, login := range []string{"免流", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"} {
+		if _, ok := c.policy.lookupForInbound("http1", login, "secret"); !ok {
+			t.Fatalf("policy front must authenticate http login %q", login)
+		}
+	}
+	// When a user-scoped route is attached (preserveIdentity=true), both login
+	// aliases are also emitted into the core config for user-based routing.
+	c.routes = []RouteSpec{{ID: "r1", Enabled: true, RuleJSON: `{"inbound_id":"http1","outbound_id":"direct","user_ids":["u1"]}`}}
 	raw, err := c.configJSON()
 	if err != nil {
 		t.Fatal(err)

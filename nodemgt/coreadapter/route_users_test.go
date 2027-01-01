@@ -82,7 +82,7 @@ func TestAttachPolicyExitKeepsUserConstraint(t *testing.T) {
 	rules := []map[string]any{
 		{"inbound": []string{"anytls"}, "auth_user": []string{"ua"}, "outbound": "exit-a"},
 	}
-	_, wrapped, _, _, err := attachPolicyExit(obs, rules, users, []string{"anytls"}, false, []OutboundSpec{
+	_, wrapped, _, _, err := attachPolicyExit(obs, rules, users, []string{"anytls"}, []OutboundSpec{
 		{ID: "exit-a", Name: "exit-a", Protocol: "socks", SettingsJSON: `{"address":"127.0.0.1","port":9}`},
 	})
 	if err != nil {
@@ -145,7 +145,7 @@ func TestAttachPolicyExitLogicalDomainKeepsUserInSubrule(t *testing.T) {
 		{"type": "direct", "tag": "direct"},
 		{"type": "socks", "tag": "exit-a", "server": "127.0.0.1", "server_port": 9},
 	}
-	_, wrapped, _, _, err := attachPolicyExit(obs, compiled, users, []string{"anytls"}, false, []OutboundSpec{
+	_, wrapped, _, _, err := attachPolicyExit(obs, compiled, users, []string{"anytls"}, []OutboundSpec{
 		{ID: "exit-a", Name: "exit-a", Protocol: "socks", SettingsJSON: `{"address":"127.0.0.1","port":9}`},
 	})
 	if err != nil {

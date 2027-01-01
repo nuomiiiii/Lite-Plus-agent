@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,11 +28,13 @@ unix时间戳，单位秒
 
 只有在启动、停止和保存时，才会进行文件的读写操作
 */
+const defaultFileName = "net_static.json"
+
 var (
 	DefaultDataPreserveDay = 31.0      // in days，保存最近多少天的数据，过期数据会被删除
 	DefaultDetectInterval  = 2.0       // in seconds，采集间隔
 	DefaultSaveInterval    = 60.0 * 10 // in seconds，写入到磁盘的间隔，避免大量IO操作，保存到文件的间隔也是这个值，而不是DetectInterval
-	SaveFilePath           = "./net_static.json"
+	SaveFilePath           = "./" + defaultFileName
 )
 
 var (
@@ -67,10 +72,92 @@ var (
 	store NetStatic
 
 	// 上次采集到的累计字节数（用于计算 delta）
-	lastCounters = map[string]struct{ Tx, Rx uint64 }{}
+	lastCounters     = map[string]struct{ Tx, Rx uint64 }{}
+	lastSampleTime   time.Time
+	lastIOSnapshot   []gnet.IOCountersStat
+	lastIOSnapshotAt time.Time
+
+	nicFilter func(string) bool
 
 	resetClock atomic.Value // resetClockState
 )
+
+// PathForConfig resolves a stable persistent location for net_static.json.
+// When --config is provided it stays alongside the config file; otherwise it
+// preserves an existing working-directory file or anchors beside the binary.
+func PathForConfig(configFile string) string {
+	if trimmed := strings.TrimSpace(configFile); trimmed != "" {
+		if abs, err := filepath.Abs(trimmed); err == nil {
+			return filepath.Join(filepath.Dir(abs), defaultFileName)
+		}
+		return filepath.Join(filepath.Dir(trimmed), defaultFileName)
+	}
+	if info, err := os.Stat(defaultFileName); err == nil && !info.IsDir() {
+		if abs, absErr := filepath.Abs(defaultFileName); absErr == nil {
+			return abs
+		}
+		return "./" + defaultFileName
+	}
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		return filepath.Join(filepath.Dir(exe), defaultFileName)
+	}
+	return "./" + defaultFileName
+}
+
+// SetSaveFilePath updates the persistence path for net_static.json safely.
+func SetSaveFilePath(path string) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return
+	}
+	mu.Lock()
+	SaveFilePath = trimmed
+	mu.Unlock()
+}
+
+// SetNicFilter installs a live interface filter evaluated on every sample.
+// When set, it supersedes any static config.Nics snapshot loaded from disk so
+// newly created or late-starting interfaces are counted automatically.
+func SetNicFilter(fn func(string) bool) {
+	mu.Lock()
+	nicFilter = fn
+	mu.Unlock()
+}
+
+// PruneDisallowedNics drops cached samples and counter baselines for interfaces
+// that are no longer allowed by the current filter.
+func PruneDisallowedNics() {
+	mu.Lock()
+	defer mu.Unlock()
+	pruneDisallowedNicsLocked()
+}
+
+// SyncNicFilter prunes newly disallowed interfaces and immediately captures
+// baselines for newly allowed interfaces when netstatic is running.
+func SyncNicFilter() {
+	mu.Lock()
+	defer mu.Unlock()
+	pruneDisallowedNicsLocked()
+	if running {
+		sampleOnceLocked()
+	}
+}
+
+func pruneDisallowedNicsLocked() {
+	for name := range lastCounters {
+		if !isNicAllowed(name) {
+			delete(lastCounters, name)
+		}
+	}
+	for name := range staticCache {
+		if !isNicAllowed(name) {
+			delete(staticCache, name)
+		}
+	}
+}
 
 type resetClockState struct {
 	Day      int
@@ -95,8 +182,12 @@ func currentResetClock() resetClockState {
 
 func nowUnix() uint64 { return uint64(time.Now().Unix()) }
 
-// isNicAllowed 判断网卡是否在监控白名单内；当未配置白名单（空切片或nil）时，允许所有网卡
+// isNicAllowed 判断网卡是否允许采集。优先使用动态回调以适配晚启动/热插拔网卡；
+// 未注册回调时回退到 config.Nics 白名单（空表示监控所有网卡）。
 func isNicAllowed(name string) bool {
+	if nicFilter != nil {
+		return nicFilter(name)
+	}
 	if len(config.Nics) == 0 {
 		return true
 	}
@@ -165,8 +256,9 @@ func loadFromFileLocked() error {
 }
 
 func saveToFileLocked() error {
+	dir := filepath.Dir(SaveFilePath)
 	// 确保目录存在
-	if err := os.MkdirAll(filepath.Dir(SaveFilePath), 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	// 写入时带上当前 config
@@ -175,24 +267,58 @@ func saveToFileLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := SaveFilePath + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".net_static-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, SaveFilePath)
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := tmpFile.Write(b); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := os.Rename(tmpPath, SaveFilePath); err != nil {
+		cleanupTmp()
+		return err
+	}
+	return nil
 }
 
 func configOrDefault(c NetStaticConfig) NetStaticConfig {
-	if c.DataPreserveDay == 0 {
+	if math.IsNaN(c.DataPreserveDay) || math.IsInf(c.DataPreserveDay, 0) || c.DataPreserveDay <= 0 {
 		c.DataPreserveDay = DefaultDataPreserveDay
 	}
-	if c.DetectInterval == 0 {
+	if math.IsNaN(c.DetectInterval) || math.IsInf(c.DetectInterval, 0) || c.DetectInterval <= 0 {
 		c.DetectInterval = DefaultDetectInterval
+	} else if c.DetectInterval < 0.1 {
+		c.DetectInterval = 0.1
 	}
-	if c.SaveInterval == 0 {
+	if math.IsNaN(c.SaveInterval) || math.IsInf(c.SaveInterval, 0) || c.SaveInterval <= 0 {
 		c.SaveInterval = DefaultSaveInterval
+	} else if c.SaveInterval < 0.1 {
+		c.SaveInterval = 0.1
 	}
 	return c
+}
+
+func safeTickerDuration(seconds float64) time.Duration {
+	dur := time.Duration(seconds * float64(time.Second))
+	if dur < 100*time.Millisecond {
+		return 100 * time.Millisecond
+	}
+	return dur
 }
 
 func purgeExpiredLocked() {
@@ -223,12 +349,40 @@ func safeDelta(cur, prev uint64) uint64 {
 	return 0
 }
 
+func sampleSleepThreshold() time.Duration {
+	detectSec := config.DetectInterval
+	if detectSec <= 0 {
+		detectSec = DefaultDetectInterval
+	}
+	threshold := time.Duration(detectSec*10) * time.Second
+	if threshold < 30*time.Second {
+		threshold = 30 * time.Second
+	}
+	return threshold
+}
+
 func sampleOnceLocked() {
 	ios, err := gnet.IOCounters(true)
 	if err != nil {
 		return
 	}
-	ts := nowUnix()
+	now := time.Now()
+	ts := uint64(now.Unix())
+	sleepResync := false
+	if !lastSampleTime.IsZero() {
+		monoGap := now.Sub(lastSampleTime)
+		wallGap := time.Unix(now.Unix(), 0).Sub(time.Unix(lastSampleTime.Unix(), 0))
+		threshold := sampleSleepThreshold()
+		if monoGap < 0 || wallGap < 0 || monoGap > threshold || wallGap > threshold {
+			sleepResync = true
+		}
+	}
+	lastSampleTime = now
+	snapshot := make([]gnet.IOCountersStat, len(ios))
+	copy(snapshot, ios)
+	lastIOSnapshot = snapshot
+	lastIOSnapshotAt = now
+
 	for _, io := range ios {
 		name := io.Name
 		// 仅监控指定网卡（当配置了 Nics 时）
@@ -238,14 +392,12 @@ func sampleOnceLocked() {
 		curTx := io.BytesSent
 		curRx := io.BytesRecv
 		prev, ok := lastCounters[name]
-		if ok {
+		if ok && !sleepResync {
 			dtx := safeDelta(curTx, prev.Tx)
 			drx := safeDelta(curRx, prev.Rx)
-			// 首次采样不记录
+			// 首次采样或休眠唤醒重同步不记录，避免异常尖峰
 			if dtx > 0 || drx > 0 {
 				staticCache[name] = append(staticCache[name], TrafficData{Timestamp: ts, Tx: dtx, Rx: drx})
-			} else {
-				// 即便为 0，也可以记录，但为了降低噪音与占用，这里忽略 0
 			}
 		}
 		lastCounters[name] = struct{ Tx, Rx uint64 }{Tx: curTx, Rx: curRx}
@@ -331,17 +483,18 @@ func sumTraffic(arr []TrafficData, ts uint64) []TrafficData {
 	return []TrafficData{{Timestamp: ts, Tx: sumTx, Rx: sumRx}}
 }
 
-// startGoroutinesLocked 启动采集和保存的 goroutines（调用前必须已持有锁）
-func startGoroutinesLocked() {
+// startGoroutinesLocked 启动采集和保存的 goroutines（调用前必须已持有锁）。
+// 传入本地 ticker 与 stopCh 引用，避免热重载替换全局变量时产生数据竞争。
+func startGoroutinesLocked(dt, st *time.Ticker, done <-chan struct{}) {
 	// 采集 goroutine
 	go func() {
 		for {
 			select {
-			case <-detectTicker.C:
+			case <-dt.C:
 				mu.Lock()
 				sampleOnceLocked()
 				mu.Unlock()
-			case <-stopCh:
+			case <-done:
 				return
 			}
 		}
@@ -351,13 +504,15 @@ func startGoroutinesLocked() {
 	go func() {
 		for {
 			select {
-			case t := <-saveTicker.C:
+			case t := <-st.C:
 				mu.Lock()
 				flushCacheLocked(uint64(t.Unix()))
 				purgeExpiredLocked()
-				_ = saveToFileLocked()
+				if err := saveToFileLocked(); err != nil {
+					log.Printf("netstatic: failed to persist %s: %v", SaveFilePath, err)
+				}
 				mu.Unlock()
-			case <-stopCh:
+			case <-done:
 				return
 			}
 		}
@@ -366,20 +521,7 @@ func startGoroutinesLocked() {
 
 // GetNetStatic 获取当前的所有流量统计数据
 func GetNetStatic() (*NetStatic, error) {
-	mu.RLock()
-	defer mu.RUnlock()
-	ensureInitLocked()
-	// 合并 store + cache（cache 不合并为单点，直接以原样返回临时视图）
-	merged := NetStatic{Interfaces: map[string][]TrafficData{}, Config: configOrDefault(config)}
-	for name, arr := range store.Interfaces {
-		cp := make([]TrafficData, len(arr))
-		copy(cp, arr)
-		merged.Interfaces[name] = cp
-	}
-	for name, arr := range staticCache {
-		merged.Interfaces[name] = append(merged.Interfaces[name], arr...)
-	}
-	return &merged, nil
+	return GetNetStaticBetween(0, 0)
 }
 
 // StartOrContinue 开始或继续流量统计
@@ -395,14 +537,35 @@ func StartOrContinue() error {
 		return err
 	}
 	// 启动 ticker
-	detectTicker = time.NewTicker(time.Duration(config.DetectInterval * float64(time.Second)))
-	saveTicker = time.NewTicker(time.Duration(config.SaveInterval * float64(time.Second)))
+	cfg := configOrDefault(config)
+	config = cfg
+	detectTicker = time.NewTicker(safeTickerDuration(cfg.DetectInterval))
+	saveTicker = time.NewTicker(safeTickerDuration(cfg.SaveInterval))
 	stopCh = make(chan struct{})
 	running = true
 
+	// 启动前先记录一次基线计数，避免首轮等待 2*DetectInterval 才开始累计
+	sampleOnceLocked()
+
 	// 启动 goroutines
-	startGoroutinesLocked()
+	startGoroutinesLocked(detectTicker, saveTicker, stopCh)
 	return nil
+}
+
+// LatestIOCounters returns a recent NIC counter snapshot captured by netstatic
+// so the main monitoring loop can reuse it without re-reading /proc/net/dev.
+func LatestIOCounters(maxAge time.Duration) ([]gnet.IOCountersStat, time.Time, bool) {
+	mu.RLock()
+	defer mu.RUnlock()
+	if !running || len(lastIOSnapshot) == 0 || lastIOSnapshotAt.IsZero() {
+		return nil, time.Time{}, false
+	}
+	if maxAge > 0 && time.Since(lastIOSnapshotAt) > maxAge {
+		return nil, time.Time{}, false
+	}
+	out := make([]gnet.IOCountersStat, len(lastIOSnapshot))
+	copy(out, lastIOSnapshot)
+	return out, lastIOSnapshotAt, true
 }
 
 // Clear 清除所有流量统计数据
@@ -413,6 +576,9 @@ func Clear() error {
 	store.Interfaces = make(map[string][]TrafficData)
 	staticCache = make(map[string][]TrafficData)
 	lastCounters = map[string]struct{ Tx, Rx uint64 }{}
+	lastSampleTime = time.Time{}
+	lastIOSnapshot = nil
+	lastIOSnapshotAt = time.Time{}
 	// 不落盘，等下次保存或停止时写
 	return nil
 }
@@ -425,6 +591,8 @@ func Stop() error {
 		return nil
 	}
 	running = false
+	lastIOSnapshot = nil
+	lastIOSnapshotAt = time.Time{}
 	if detectTicker != nil {
 		detectTicker.Stop()
 	}
@@ -444,7 +612,6 @@ func Stop() error {
 func GetNetStaticBetween(start, end uint64) (*NetStatic, error) {
 	mu.RLock()
 	defer mu.RUnlock()
-	ensureInitLocked()
 	res := NetStatic{Interfaces: map[string][]TrafficData{}, Config: configOrDefault(config)}
 	inRange := func(ts uint64) bool { return (start == 0 || ts >= start) && (end == 0 || ts <= end) }
 	for name, arr := range store.Interfaces {
@@ -469,42 +636,10 @@ func GetNetStaticBetween(start, end uint64) (*NetStatic, error) {
 	return &res, nil
 }
 
-// GetTotalTraffic 获取总流量统计数据, key为网卡名称, value为对应的流量数据总和
-func GetTotalTraffic() (map[string]TrafficData, error) {
-	mu.RLock()
-	defer mu.RUnlock()
-	ensureInitLocked()
-	res := map[string]TrafficData{}
-	add := func(name string, tx, rx uint64) {
-		cur := res[name]
-		cur.Tx += tx
-		cur.Rx += rx
-		res[name] = cur
-	}
-	for name, arr := range store.Interfaces {
-		var tx, rx uint64
-		for _, td := range arr {
-			tx += td.Tx
-			rx += td.Rx
-		}
-		add(name, tx, rx)
-	}
-	for name, arr := range staticCache {
-		var tx, rx uint64
-		for _, td := range arr {
-			tx += td.Tx
-			rx += td.Rx
-		}
-		add(name, tx, rx)
-	}
-	return res, nil
-}
-
 // GetTotalTrafficBetween 获取指定时间段内的总流量统计数据，start和end为unix时间戳
 func GetTotalTrafficBetween(start, end uint64) (map[string]TrafficData, error) {
 	mu.RLock()
 	defer mu.RUnlock()
-	ensureInitLocked()
 	res := map[string]TrafficData{}
 	inRange := func(ts uint64) bool { return (start == 0 || ts >= start) && (end == 0 || ts <= end) }
 	add := func(name string, tx, rx uint64) {
@@ -545,14 +680,14 @@ func SetNewConfig(newCfg NetStaticConfig) error {
 	mu.Lock()
 	defer mu.Unlock()
 	ensureInitLocked()
-	// 合并新配置
-	if newCfg.DataPreserveDay != 0 {
+	// 合并新配置（非正数视为未指定，防止无效间隔导致 NewTicker panic）
+	if newCfg.DataPreserveDay > 0 {
 		store.Config.DataPreserveDay = newCfg.DataPreserveDay
 	}
-	if newCfg.DetectInterval != 0 {
+	if newCfg.DetectInterval > 0 {
 		store.Config.DetectInterval = newCfg.DetectInterval
 	}
-	if newCfg.SaveInterval != 0 {
+	if newCfg.SaveInterval > 0 {
 		store.Config.SaveInterval = newCfg.SaveInterval
 	}
 	// Nics: nil 表示不修改；非 nil 则更新（空切片表示监控所有网卡）
@@ -577,46 +712,21 @@ func SetNewConfig(newCfg NetStaticConfig) error {
 		}
 		close(stopCh)
 
-		// 重新创建 ticker 和 channel
-		detectTicker = time.NewTicker(time.Duration(cfg.DetectInterval * float64(time.Second)))
-		saveTicker = time.NewTicker(time.Duration(cfg.SaveInterval * float64(time.Second)))
+		// 重新创建 ticker 和 channel（下限 100ms 防止极小浮点导致 NewTicker(0) panic）
+		detectTicker = time.NewTicker(safeTickerDuration(cfg.DetectInterval))
+		saveTicker = time.NewTicker(safeTickerDuration(cfg.SaveInterval))
 		stopCh = make(chan struct{})
 
 		// 重新启动 goroutines
-		startGoroutinesLocked()
+		startGoroutinesLocked(detectTicker, saveTicker, stopCh)
 
-		// 当配置了指定网卡白名单时，清理不在白名单内的缓存与上次计数，避免无用数据积累
-		if len(cfg.Nics) > 0 {
-			allowed := make(map[string]struct{}, len(cfg.Nics))
-			for _, n := range cfg.Nics {
-				allowed[n] = struct{}{}
-			}
-			for name := range lastCounters {
-				if _, ok := allowed[name]; !ok {
-					delete(lastCounters, name)
-				}
-			}
-			for name := range staticCache {
-				if _, ok := allowed[name]; !ok {
-					delete(staticCache, name)
-				}
-			}
-		}
+		// 清理不再允许采集的网卡缓存与基线，避免无用数据积累
+		pruneDisallowedNicsLocked()
 	}
-	// 立即写盘
-	_ = saveToFileLocked()
-	// 同时做一次过期清理
+	// 先做过期清理，再落盘，确保磁盘文件立即反映新的保留天数
 	purgeExpiredLocked()
-	return nil
-}
-
-func ForceReplaceRecord(rec map[string][]TrafficData) error {
-	mu.Lock()
-	defer mu.Unlock()
-	ensureInitLocked()
-	store.Interfaces = rec
-	// 不立即写盘，等下一次周期性保存或停止时写
-	// 同时做一次过期清理
-	purgeExpiredLocked()
+	if err := saveToFileLocked(); err != nil {
+		log.Printf("netstatic: failed to persist %s: %v", SaveFilePath, err)
+	}
 	return nil
 }

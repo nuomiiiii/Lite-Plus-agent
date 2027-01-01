@@ -4,6 +4,7 @@ import (
 	"log"
 
 	monitoring "github.com/nuomiiiii/lite-agent/monitoring/unit"
+	"github.com/nuomiiiii/lite-agent/runtimeconfig"
 	"github.com/spf13/cobra"
 )
 
@@ -12,6 +13,20 @@ var CheckMemCmd = &cobra.Command{
 	Short: "Check memory usage",
 	Long:  `Check memory usage`,
 	Run: func(cmd *cobra.Command, args []string) {
+		if err := loadEffectiveConfig(cmd, flags); err != nil {
+			log.Printf("Warning: failed to load effective config: %v", err)
+		}
+		runtimeconfig.Initialize(runtimeconfig.State{
+			MonthRotate:         flags.MonthRotate,
+			MonthRotateTime:     flags.MonthRotateTime,
+			MonthRotateTimezone: flags.MonthRotateTimezone,
+			Interval:            flags.Interval,
+			IncludeNics:         flags.IncludeNics,
+			ExcludeNics:         flags.ExcludeNics,
+			IncludeMountpoints:  flags.IncludeMountpoints,
+			MemoryIncludeCache:  flags.MemoryIncludeCache,
+			EnableGPU:           flags.EnableGPU,
+		})
 		log.Println("--- Memory Check ---")
 
 		// Print raw /proc/meminfo if on Linux
@@ -43,6 +58,13 @@ var CheckMemCmd = &cobra.Command{
 		printRamInfo(monitoring.GetMemHtopLike())
 		printRamInfo(monitoring.GetMemGopsutil())
 		printRamInfo(monitoring.CallFree())
+		if flags.CgroupMemory {
+			if cg, ok := monitoring.GetMemCgroup(flags.MemoryIncludeCache); ok {
+				printRamInfo(cg)
+			} else {
+				log.Println("[cgroup] unavailable or unlimited; falling back to host memory")
+			}
+		}
 
 		log.Println("--- Current Configured ---")
 		printRamInfo(monitoring.Ram())

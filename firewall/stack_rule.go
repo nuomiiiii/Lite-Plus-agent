@@ -1,30 +1,51 @@
 package firewall
 
 import (
-	"net"
+	"net/netip"
 	"strings"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 )
 
-func sourceFitsStack(source, stack string) bool {
-	source = strings.TrimSpace(source)
+func parseRuleSource(source string) (netip.Addr, bool) {
 	if source == "" {
-		return true
+		return netip.Addr{}, true
 	}
-	host := source
-	if i := strings.Index(source, "/"); i >= 0 {
-		host = source[:i]
+	if source != strings.TrimSpace(source) {
+		return netip.Addr{}, false
 	}
-	ip := net.ParseIP(strings.TrimSpace(host))
-	if ip == nil {
+	var addr netip.Addr
+	if strings.Contains(source, "/") {
+		pfx, err := netip.ParsePrefix(source)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		addr = pfx.Addr()
+	} else {
+		parsed, err := netip.ParseAddr(source)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		addr = parsed
+	}
+	if !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
+		return netip.Addr{}, false
+	}
+	return addr, true
+}
+
+func sourceFitsStack(source, stack string) bool {
+	addr, ok := parseRuleSource(source)
+	if !ok {
 		return false
 	}
-	is4 := ip.To4() != nil
-	if stack == v2.FirewallStackV6 {
-		return !is4
+	if !addr.IsValid() {
+		return true
 	}
-	return is4
+	if stack == v2.FirewallStackV6 {
+		return addr.Is6()
+	}
+	return addr.Is4()
 }
 
 func ruleAppliesToStack(rule v2.FirewallRule, stack string) bool {

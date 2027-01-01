@@ -92,14 +92,10 @@ func inboundSpecByID(inbounds []InboundSpec) map[string]InboundSpec {
 	return out
 }
 
-func proxyLoginNames(u UserSpec) []string {
-	return userLoginNames(u)
-}
-
 func kernelAuthIdentities(proto string, u UserSpec) []string {
 	switch strings.ToLower(strings.TrimSpace(proto)) {
 	case "socks", "http", "mixed", "":
-		return proxyLoginNames(u)
+		return userLoginNames(u)
 	default:
 		if id := strings.TrimSpace(u.ID); id != "" {
 			return []string{id}

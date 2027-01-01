@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"reflect"
 	"strings"
 	"sync"
@@ -41,14 +42,16 @@ type ipLimitDispatcher struct {
 }
 
 type xrayLinkSession struct {
-	stop       chan struct{}
-	stopOnce   sync.Once
-	finishOnce sync.Once
-	untrack    func()
-	readers    []buf.Reader
-	writers    []buf.Writer
-	conn       io.Closer
-	remDirs    atomic.Int32
+	stop      chan struct{}
+	stopOnce  sync.Once
+	mu        sync.Mutex
+	finished  bool
+	stopAfter func() bool
+	untrack   func()
+	readers   []buf.Reader
+	writers   []buf.Writer
+	conn      io.Closer
+	remDirs   atomic.Int32
 }
 
 func newXrayLinkSession(conn io.Closer, readers []buf.Reader, writers []buf.Writer, dirs int32) *xrayLinkSession {
@@ -80,16 +83,48 @@ func (ls *xrayLinkSession) dirDone() {
 	}
 }
 
+func (ls *xrayLinkSession) setCleanup(untrack func(), stopAfter func() bool) {
+	if ls == nil {
+		return
+	}
+	ls.mu.Lock()
+	if ls.finished {
+		ls.mu.Unlock()
+		if stopAfter != nil {
+			stopAfter()
+		}
+		if untrack != nil {
+			untrack()
+		}
+		return
+	}
+	ls.untrack = untrack
+	ls.stopAfter = stopAfter
+	ls.mu.Unlock()
+}
+
 func (ls *xrayLinkSession) finish() {
 	if ls == nil {
 		return
 	}
 	ls.closeStop()
-	ls.finishOnce.Do(func() {
-		if ls.untrack != nil {
-			ls.untrack()
-		}
-	})
+	ls.mu.Lock()
+	if ls.finished {
+		ls.mu.Unlock()
+		return
+	}
+	ls.finished = true
+	stopAfter := ls.stopAfter
+	untrack := ls.untrack
+	ls.stopAfter = nil
+	ls.untrack = nil
+	ls.mu.Unlock()
+	if stopAfter != nil {
+		stopAfter()
+	}
+	if untrack != nil {
+		untrack()
+	}
 }
 
 func (ls *xrayLinkSession) Close() error {
@@ -111,7 +146,9 @@ func (ls *xrayLinkSession) Close() error {
 }
 
 func (d *ipLimitDispatcher) Dispatch(ctx context.Context, dest xnet.Destination) (*transport.Link, error) {
-	restoreXraySystemDialer()
+	if xrayDestBlocked(dest) {
+		return nil, fmt.Errorf("destination blocked")
+	}
 	release, ok := d.hold(ctx)
 	if !ok {
 		return nil, fmt.Errorf("user denied")
@@ -120,6 +157,7 @@ func (d *ipLimitDispatcher) Dispatch(ctx context.Context, dest xnet.Destination)
 	rawOutReader := outLink.Reader
 	rawOutWriter := outLink.Writer
 	ls := d.trackAndMeterLinks(ctx, inLink, outLink)
+	preDispatchReader := outLink.Reader
 	stopCancel := context.AfterFunc(ctx, func() {
 		common.Close(inLink.Writer)
 		common.Interrupt(rawOutReader)
@@ -129,12 +167,12 @@ func (d *ipLimitDispatcher) Dispatch(ctx context.Context, dest xnet.Destination)
 	go func() {
 		err := d.Dispatcher.DispatchLink(ctx, dest, outLink)
 		stopCancel()
-		// DefaultDispatcher.DispatchLink wraps outLink.Reader in *buf.TimeoutWrapperReader
-		// (which does not implement common.Interruptible), so outbound Handler.Dispatch's
-		// trailing common.Interrupt(link.Reader) is a no-op. For inbounds like SS2022 whose
-		// singbridge.PipeConnWrapper.Close() never closes inLink.Writer, freedom's requestDone
-		// goroutine would otherwise stay blocked on rawOutReader.ReadMultiBuffer() forever.
-		_, wrappedByDefault := outLink.Reader.(*buf.TimeoutWrapperReader)
+		// DefaultDispatcher.DispatchLink wraps outLink.Reader (either in
+		// *buf.TimeoutWrapperReader or in sniffing's *cachedReader, neither of
+		// which implements common.Interruptible), so outbound Handler.Dispatch's
+		// trailing common.Interrupt(link.Reader) is a no-op. Comparing against
+		// preDispatchReader covers both sniffing-off and sniffing-on paths.
+		wrappedByDefault := outLink.Reader != preDispatchReader
 		if err != nil || wrappedByDefault {
 			common.Close(inLink.Writer)
 			common.Interrupt(rawOutReader)
@@ -163,8 +201,30 @@ func (d *ipLimitDispatcher) Dispatch(ctx context.Context, dest xnet.Destination)
 	return inLink, nil
 }
 
+func xrayDestBlocked(dest xnet.Destination) bool {
+	if dest.Address == nil {
+		return false
+	}
+	port := int(dest.Port)
+	switch dest.Address.Family() {
+	case xnet.AddressFamilyIPv4, xnet.AddressFamilyIPv6:
+		ip := dest.Address.IP()
+		return isBlockedIMDSIP(ip) || isAgentInternalLoopback(ip, port)
+	case xnet.AddressFamilyDomain:
+		return isBlockedDestHostPort(dest.Address.Domain(), port)
+	default:
+		return false
+	}
+}
+
 func (d *ipLimitDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
-	restoreXraySystemDialer()
+	if xrayDestBlocked(dest) {
+		if link != nil {
+			common.Close(link.Writer)
+			common.Interrupt(link.Reader)
+		}
+		return fmt.Errorf("destination blocked")
+	}
 	release, ok := d.hold(ctx)
 	if !ok {
 		if link != nil {
@@ -180,14 +240,19 @@ func (d *ipLimitDispatcher) DispatchLink(ctx context.Context, dest xnet.Destinat
 		rawWriter = link.Writer
 	}
 	ls := d.trackAndMeterLink(ctx, link)
+	var preDispatchReader buf.Reader
+	if link != nil {
+		preDispatchReader = link.Reader
+	}
 	stopCancel := context.AfterFunc(ctx, func() {
 		common.Interrupt(rawReader)
 		common.Close(rawWriter)
 	})
 	err := d.Dispatcher.DispatchLink(ctx, dest, link)
 	stopCancel()
+	wrappedByDefault := false
 	if link != nil {
-		_, wrappedByDefault := link.Reader.(*buf.TimeoutWrapperReader)
+		wrappedByDefault = link.Reader != preDispatchReader
 		if err != nil || wrappedByDefault {
 			common.Interrupt(rawReader)
 			common.Close(rawWriter)
@@ -201,6 +266,14 @@ func (d *ipLimitDispatcher) DispatchLink(ctx context.Context, dest xnet.Destinat
 			release()
 		}
 		return err
+	}
+	if wrappedByDefault {
+		if ls != nil {
+			ls.finish()
+		}
+		if release != nil {
+			release()
+		}
 	}
 	return nil
 }
@@ -224,7 +297,7 @@ func (d *ipLimitDispatcher) resolveSessionUser(ctx context.Context) (userID stri
 	if strings.HasPrefix(in.Tag, "nodemgt-core-") || d.policy.isLoopUser(in.User.Email) {
 		return "", false, nil
 	}
-	userID = d.policy.mapStatName(in.User.Email)
+	userID = d.policy.mapStatNameForInbound(in.Tag, in.User.Email)
 	if userID == "" {
 		return "", false, nil
 	}
@@ -268,8 +341,9 @@ func (d *ipLimitDispatcher) trackAndMeterLink(ctx context.Context, link *transpo
 	}
 	ls := newXrayLinkSession(conn, readers, writers, dirs)
 	if !d.policy.skipCoreIPTag(sessionInboundTag(ctx)) {
-		ls.untrack = d.policy.sess.Track(userID, ls)
-		context.AfterFunc(ctx, ls.finish)
+		untrack := d.policy.sess.Track(userID, ls)
+		stopAfter := context.AfterFunc(ctx, ls.finish)
+		ls.setCleanup(untrack, stopAfter)
 	}
 	if meter {
 		link.Reader, link.Writer = wrapQuotaIOSession(d.policy, userID, link.Reader, link.Writer, ls)
@@ -308,8 +382,9 @@ func (d *ipLimitDispatcher) trackAndMeterLinks(ctx context.Context, inLink, outL
 	}
 	ls := newXrayLinkSession(conn, readers, writers, dirs)
 	if !d.policy.skipCoreIPTag(sessionInboundTag(ctx)) {
-		ls.untrack = d.policy.sess.Track(userID, ls)
-		context.AfterFunc(ctx, ls.finish)
+		untrack := d.policy.sess.Track(userID, ls)
+		stopAfter := context.AfterFunc(ctx, ls.finish)
+		ls.setCleanup(untrack, stopAfter)
 	}
 	if meter {
 		if inLink != nil {
@@ -444,8 +519,8 @@ func (d *ipLimitDispatcher) hold(ctx context.Context) (func(), bool) {
 	if strings.HasPrefix(in.Tag, "nodemgt-core-") || d.policy.isLoopUser(in.User.Email) {
 		return nil, true
 	}
-	userID := d.policy.mapStatName(in.User.Email)
-	if userID != "" && d.policy.userBlocked(userID) {
+	userID := d.policy.mapStatNameForInbound(in.Tag, in.User.Email)
+	if userID != "" && d.policy.userBlockedForInbound(userID, in.Tag) {
 		return nil, false
 	}
 	if d.policy.skipCoreIPTag(in.Tag) {
@@ -475,15 +550,19 @@ func (d *ipLimitDispatcher) hold(ctx context.Context) (func(), bool) {
 	if len(releases) == 0 {
 		return nil, true
 	}
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() {
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
 			for _, fn := range releases {
 				fn()
 			}
 		})
 	}
-	context.AfterFunc(ctx, release)
+	stopAfter := context.AfterFunc(ctx, cleanup)
+	release := func() {
+		stopAfter()
+		cleanup()
+	}
 	return release, true
 }
 
@@ -691,6 +770,22 @@ func captureXraySystemDialer(inst *xraycore.Instance) {
 	internet.InitSystemDialer(dc, om)
 }
 
+func clearXraySystemDialer(inst *xraycore.Instance) {
+	if inst == nil {
+		return
+	}
+	om, _ := inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	liveXrayDialer.mu.Lock()
+	if om == nil || liveXrayDialer.om != om {
+		liveXrayDialer.mu.Unlock()
+		return
+	}
+	liveXrayDialer.dc = nil
+	liveXrayDialer.om = nil
+	liveXrayDialer.mu.Unlock()
+	internet.InitSystemDialer(nil, nil)
+}
+
 func restoreXraySystemDialer() {
 	liveXrayDialer.mu.Lock()
 	dc, om := liveXrayDialer.dc, liveXrayDialer.om
@@ -701,7 +796,94 @@ func restoreXraySystemDialer() {
 	internet.InitSystemDialer(dc, om)
 }
 
+var safeXrayDialerOnce sync.Once
+
+func ensureSafeXraySystemDialer() {
+	safeXrayDialerOnce.Do(func() {
+		internet.UseAlternativeSystemDialer(&safeXraySystemDialer{})
+	})
+}
+
+type safeXraySystemDialer struct {
+	base internet.DefaultSystemDialer
+}
+
+func (d *safeXraySystemDialer) DestIpAddress() net.IP {
+	return d.base.DestIpAddress()
+}
+
+func (d *safeXraySystemDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destination, sockopt *internet.SocketConfig) (net.Conn, error) {
+	if dest.Address == nil {
+		return d.dialAndWrap(ctx, src, dest, sockopt)
+	}
+	port := int(dest.Port)
+	switch dest.Address.Family() {
+	case xnet.AddressFamilyIPv4, xnet.AddressFamilyIPv6:
+		ip := dest.Address.IP()
+		if isBlockedIMDSIP(ip) || isAgentInternalLoopback(ip, port) {
+			return nil, fmt.Errorf("destination blocked")
+		}
+		return d.dialAndWrap(ctx, src, dest, sockopt)
+	case xnet.AddressFamilyDomain:
+		host := dest.Address.Domain()
+		if isBlockedDestHostPort(host, port) {
+			return nil, fmt.Errorf("destination blocked")
+		}
+		stack := dialStackDual
+		if src != nil && src != xnet.AnyIP {
+			if src.Family().IsIPv4() {
+				stack = dialStackIPv4
+			} else if src.Family().IsIPv6() {
+				stack = dialStackIPv6
+			}
+		}
+		candidates, err := resolveSafeIPs(ctx, host, port, stack, true)
+		if err != nil {
+			return nil, err
+		}
+		if len(candidates) == 0 {
+			return nil, fmt.Errorf("no address for %s", host)
+		}
+		if dest.Network == xnet.Network_UDP {
+			resolved := dest
+			resolved.Address = xnet.IPAddress(candidates[0])
+			return d.dialAndWrap(ctx, src, resolved, sockopt)
+		}
+		var lastErr error
+		for _, ip := range candidates {
+			resolved := dest
+			resolved.Address = xnet.IPAddress(ip)
+			conn, dialErr := d.dialAndWrap(ctx, src, resolved, sockopt)
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	default:
+		return d.dialAndWrap(ctx, src, dest, sockopt)
+	}
+}
+
+func (d *safeXraySystemDialer) dialAndWrap(ctx context.Context, src xnet.Address, dest xnet.Destination, sockopt *internet.SocketConfig) (net.Conn, error) {
+	conn, err := d.base.Dial(ctx, src, dest, sockopt)
+	if err != nil {
+		return nil, err
+	}
+	if pw, ok := conn.(*internet.PacketConnWrapper); ok && pw != nil && pw.PacketConn != nil {
+		if ua, ok := pw.Dest.(*net.UDPAddr); ok && ua != nil {
+			if isBlockedIMDSIP(ua.IP) || isAgentInternalLoopback(ua.IP, ua.Port) {
+				_ = conn.Close()
+				return nil, fmt.Errorf("destination blocked")
+			}
+		}
+		pw.PacketConn = &safePacketConn{PacketConn: pw.PacketConn}
+	}
+	return conn, nil
+}
+
 func startXrayInstance(ctx context.Context, raw []byte, policy *policyEngine) (*xraycore.Instance, error) {
+	ensureSafeXraySystemDialer()
 	config, err := xraycore.LoadConfig("json", bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
@@ -710,28 +892,39 @@ func startXrayInstance(ctx context.Context, raw []byte, policy *policyEngine) (*
 	if err != nil {
 		return nil, err
 	}
+	// Wrap the dispatcher and inbound workers before inst.Start() spawns any
+	// listeners so there is neither a startup policy-bypass window nor a data
+	// race on Xray's internal feature/worker fields.
+	if err := wrapXrayDispatcher(inst, policy); err != nil {
+		_ = inst.Close()
+		return nil, err
+	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
 		return nil, err
 	}
 	captureXraySystemDialer(inst)
-	wrapXrayDispatcher(inst, policy)
 	return inst, nil
 }
 
-func wrapXrayDispatcher(inst *xraycore.Instance, policy *policyEngine) {
+func wrapXrayDispatcher(inst *xraycore.Instance, policy *policyEngine) error {
 	feat := inst.GetFeature(routing.DispatcherType())
 	inner, ok := feat.(routing.Dispatcher)
 	if !ok || inner == nil {
-		return
+		return fmt.Errorf("xray dispatcher feature unavailable")
 	}
 	if _, wrapped := inner.(*ipLimitDispatcher); wrapped {
-		return
+		return nil
 	}
 	next := &ipLimitDispatcher{Dispatcher: inner, policy: policy}
-	replaceXrayFeature(inst, inner, next)
-	patchInboundMuxDispatchers(inst, next)
+	if err := replaceXrayFeature(inst, inner, next); err != nil {
+		return err
+	}
+	if err := patchInboundMuxDispatchers(inst, next); err != nil {
+		return err
+	}
 	wrapWorkerProxyRecover(inst)
+	return nil
 }
 
 type recoveringInbound struct {
@@ -805,54 +998,65 @@ func wrapHandlerWorkerProxy(h any) {
 	}
 }
 
-func patchInboundMuxDispatchers(inst *xraycore.Instance, wrap routing.Dispatcher) {
+func patchInboundMuxDispatchers(inst *xraycore.Instance, wrap routing.Dispatcher) error {
 	feat := inst.GetFeature(inbound.ManagerType())
 	mgr, ok := feat.(inbound.Manager)
 	if !ok || mgr == nil {
-		return
+		return nil
 	}
 	for _, h := range mgr.ListHandlers(context.Background()) {
-		setMuxDispatcher(h, wrap)
+		if err := setMuxDispatcher(h, wrap); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func setMuxDispatcher(h any, wrap routing.Dispatcher) {
+func setMuxDispatcher(h any, wrap routing.Dispatcher) error {
 	v := reflect.ValueOf(h)
 	if v.Kind() == reflect.Ptr {
 		if v.IsNil() {
-			return
+			return nil
 		}
 		v = v.Elem()
 	}
 	if v.Kind() != reflect.Struct {
-		return
+		return nil
 	}
 	muxField := v.FieldByName("mux")
-	if !muxField.IsValid() || muxField.Kind() != reflect.Ptr || muxField.IsNil() {
-		return
+	if !muxField.IsValid() {
+		if v.Type().Name() == "AlwaysOnInboundHandler" {
+			return fmt.Errorf("xray inbound handler missing mux field")
+		}
+		return nil
+	}
+	if muxField.Kind() != reflect.Ptr || muxField.IsNil() {
+		return nil
 	}
 	muxVal := reflect.NewAt(muxField.Type(), unsafe.Pointer(muxField.UnsafeAddr())).Elem()
 	if muxVal.IsNil() {
-		return
+		return nil
 	}
 	srv := muxVal.Elem()
 	disp := srv.FieldByName("dispatcher")
 	if !disp.IsValid() {
-		return
+		return fmt.Errorf("xray mux server missing dispatcher field")
 	}
 	reflect.NewAt(disp.Type(), unsafe.Pointer(disp.UnsafeAddr())).Elem().Set(reflect.ValueOf(wrap))
+	return nil
 }
 
-func replaceXrayFeature(inst *xraycore.Instance, old, next features.Feature) {
+func replaceXrayFeature(inst *xraycore.Instance, old, next features.Feature) error {
 	v := reflect.ValueOf(inst).Elem().FieldByName("features")
 	if !v.IsValid() {
-		return
+		return fmt.Errorf("xray instance missing features field")
 	}
 	slice := reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem()
 	for i := 0; i < slice.Len(); i++ {
 		if slice.Index(i).Interface() == old {
 			slice.Index(i).Set(reflect.ValueOf(next))
-			return
+			return nil
 		}
 	}
+	return fmt.Errorf("xray dispatcher feature not found in instance")
 }

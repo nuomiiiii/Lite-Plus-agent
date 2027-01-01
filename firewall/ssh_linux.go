@@ -6,18 +6,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 )
 
 const (
-	linuxSSHConfig    = "/etc/ssh/sshd_config"
-	linuxSSHDropinDir = "/etc/ssh/sshd_config.d"
+	linuxSSHConfig        = "/etc/ssh/sshd_config"
+	linuxSSHDropinDir     = "/etc/ssh/sshd_config.d"
+	linuxSystemdUnitDir   = "/etc/systemd/system"
+	plusSSHSocketDropin   = "zz-lite-plus-port.conf"
+	legacySSHSocketDropin = "99-lite-plus-port.conf"
 )
 
-type sshFileSnap struct {
-	path    string
-	data    []byte
-	existed bool
+func systemdRunning() bool {
+	_, err := os.Stat("/run/systemd/system")
+	return err == nil && lookPath("systemctl")
 }
 
 func detectedSSHPort() string {
@@ -44,7 +49,14 @@ func linuxSSHListenPorts() []string {
 	}
 	if lookPath("netstat") {
 		if out, err := runCmd(cmdTimeout, "netstat", "-ltnp"); err == nil {
-			return parseSSHListenPorts(out)
+			if ports := parseSSHListenPorts(out); len(ports) > 0 {
+				return ports
+			}
+		}
+	}
+	if unit := activeSSHSocketUnit(); unit != "" {
+		if show, err := runCmd(cmdTimeout, "systemctl", "show", "-p", "Listen", "--value", unit); err == nil {
+			return parseSystemdSocketShowPorts(show)
 		}
 	}
 	return nil
@@ -91,85 +103,232 @@ func linuxSSHConfigFiles() []string {
 	return files
 }
 
-func snapshotSSHConfigs() []sshFileSnap {
+func snapshotSSHFile(path string) sshFileSnap {
+	snap := sshFileSnap{path: path}
+	if st, err := os.Stat(path); err == nil {
+		snap.existed = true
+		snap.mode = st.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		snap.existed = true
+	}
+	if raw, err := os.ReadFile(path); err == nil {
+		snap.existed = true
+		snap.readable = true
+		snap.data = raw
+	}
+	return snap
+}
+
+func snapshotSSHConfigs() sshConfigSnap {
 	paths := linuxSSHConfigFiles()
 	plus := filepath.Join(linuxSSHDropinDir, plusSSHDropin)
 	foundPlus := false
-	out := make([]sshFileSnap, 0, len(paths)+1)
+	out := make([]sshFileSnap, 0, len(paths)+5)
 	for _, path := range paths {
 		if filepath.Clean(path) == filepath.Clean(plus) {
 			foundPlus = true
 		}
-		snap := sshFileSnap{path: path}
-		raw, err := os.ReadFile(path)
-		if err == nil {
-			snap.existed = true
-			snap.data = raw
-		}
-		out = append(out, snap)
+		out = append(out, snapshotSSHFile(path))
 	}
 	if !foundPlus {
-		snap := sshFileSnap{path: plus}
-		if raw, err := os.ReadFile(plus); err == nil {
-			snap.existed = true
-			snap.data = raw
-		}
-		out = append(out, snap)
+		out = append(out, snapshotSSHFile(plus))
 	}
-	return out
+	socketUnit := activeSSHSocketUnit()
+	for _, unit := range []string{"ssh.socket", "sshd.socket"} {
+		for _, name := range []string{plusSSHSocketDropin, legacySSHSocketDropin} {
+			dropin := filepath.Join(linuxSystemdUnitDir, unit+".d", name)
+			out = append(out, snapshotSSHFile(dropin))
+		}
+	}
+	return sshConfigSnap{files: out, socketUnit: socketUnit}
 }
 
-func restoreSSHConfigs(snaps []sshFileSnap) {
-	if len(snaps) == 0 {
+func restoreSSHConfigs(snap sshConfigSnap) {
+	if len(snap.files) == 0 && snap.socketUnit == "" {
 		return
 	}
-	for _, snap := range snaps {
-		if !snap.existed {
-			_ = os.Remove(snap.path)
+	for _, f := range snap.files {
+		if !f.existed {
+			_ = os.Remove(f.path)
 			continue
 		}
-		_ = os.WriteFile(snap.path, snap.data, 0o644)
+		if !f.readable {
+			continue
+		}
+		_ = os.MkdirAll(filepath.Dir(f.path), 0o755)
+		mode := f.mode
+		if mode == 0 {
+			mode = 0o600
+		}
+		_ = os.WriteFile(f.path, f.data, mode)
 	}
-	_ = reloadSSH()
-}
-
-func syncSSHListenPort(raw string) error {
-	port := keepPort(raw)
-	if port == "" {
-		return nil
-	}
-	if preferSSHPort(linuxSSHListenPorts()) == port {
-		return nil
-	}
-	if detectedSSHPort() == port && preferSSHPort(linuxSSHConfigPorts()) == port {
-		return nil
-	}
-	if !linuxSSHDPresent() {
-		return fmt.Errorf("本机没有 sshd，无法改 SSH 监听端口")
-	}
-	if err := writeLinuxSSHPort(port); err != nil {
-		return err
-	}
-	if err := testSSHConfig(); err != nil {
-		return fmt.Errorf("sshd 配置检查失败: %w", err)
+	if snap.socketUnit != "" {
+		_ = restartSSHSocketUnit(snap.socketUnit)
+		return
 	}
 	if err := reloadSSH(); err != nil {
+		_ = restartSSH()
+	}
+}
+
+func activeSSHSocketUnit() string {
+	if !systemdRunning() {
+		return ""
+	}
+	for _, unit := range []string{"ssh.socket", "sshd.socket"} {
+		out, err := runCmd(cmdTimeout, "systemctl", "is-active", unit)
+		if err == nil && strings.TrimSpace(out) == "active" {
+			return unit
+		}
+	}
+	return ""
+}
+
+func linuxSSHListenAddresses() []string {
+	var addrs []string
+	for _, path := range linuxSSHConfigFiles() {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		addrs = append(addrs, parseSSHListenAddresses(string(raw))...)
+	}
+	return addrs
+}
+
+func syncSSHSocketPort(unit, port string) error {
+	if unit == "" {
+		return nil
+	}
+	dir := filepath.Join(linuxSystemdUnitDir, unit+".d")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	addrs := linuxSSHListenAddresses()
+	if len(addrs) == 0 {
+		if show, err := runCmd(cmdTimeout, "systemctl", "show", "-p", "Listen", "--value", unit); err == nil {
+			addrs = parseSystemdSocketShowListenAddrs(show)
+		}
+	}
+	streams, explicit := systemdListenStreams(addrs, port)
+	var b strings.Builder
+	b.WriteString("# Managed by Lite Plus.\n[Socket]\nListenStream=\n")
+	if explicit {
+		b.WriteString("BindIPv6Only=ipv6-only\n")
+	}
+	for _, stream := range streams {
+		b.WriteString("ListenStream=" + stream + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, plusSSHSocketDropin), []byte(b.String()), 0o644); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(dir, legacySSHSocketDropin))
+	return restartSSHSocketUnit(unit)
+}
+
+func restartSSHSocketUnit(unit string) error {
+	if unit == "" || !systemdRunning() {
+		return nil
+	}
+	if _, err := runCmd(15*time.Second, "systemctl", "daemon-reload"); err != nil {
+		return err
+	}
+	_, _ = runCmd(cmdTimeout, "systemctl", "reset-failed", unit)
+	if _, err := runCmd(15*time.Second, "systemctl", "restart", unit); err != nil {
 		return err
 	}
 	return nil
 }
 
-func writeLinuxSSHPort(port string) error {
+func sshPortListeningNow(port, socketUnit string) bool {
+	if socketUnit != "" {
+		out, err := runCmd(cmdTimeout, "systemctl", "is-active", socketUnit)
+		if err != nil || strings.TrimSpace(out) != "active" {
+			return false
+		}
+		if show, err := runCmd(cmdTimeout, "systemctl", "show", "-p", "Listen", "--value", socketUnit); err == nil {
+			for _, p := range parseSystemdSocketShowPorts(show) {
+				if p == port {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, p := range linuxSSHListenPorts() {
+		if p == port {
+			return true
+		}
+	}
+	return false
+}
+
+func syncSSHListenPort(raw string) (bool, error) {
+	port := keepPort(raw)
+	if port == "" {
+		return false, nil
+	}
+	socketUnit := activeSSHSocketUnit()
+	if sshPortListeningNow(port, socketUnit) {
+		return false, nil
+	}
+	if socketUnit == "" && detectedSSHPort() == port && preferSSHPort(linuxSSHConfigPorts()) == port {
+		return false, nil
+	}
+	if !linuxSSHDPresent() {
+		return false, fmt.Errorf("本机没有 sshd，无法改 SSH 监听端口")
+	}
+	changed, err := writeLinuxSSHPort(port)
+	if err != nil {
+		return changed, err
+	}
+	if err := testSSHConfig(); err != nil {
+		return true, fmt.Errorf("sshd 配置检查失败: %w", err)
+	}
+	if socketUnit != "" {
+		if err := syncSSHSocketPort(socketUnit, port); err != nil {
+			return true, fmt.Errorf("重载 %s 失败: %w", socketUnit, err)
+		}
+	} else if err := reloadSSH(); err != nil {
+		return true, err
+	}
+	if socketUnit != "" || lookPath("ss") || lookPath("netstat") {
+		deadline := time.Now().Add(1200 * time.Millisecond)
+		for {
+			if sshPortListeningNow(port, socketUnit) {
+				break
+			}
+			if time.Now().After(deadline) {
+				return true, fmt.Errorf("sshd 重载后未在端口 %s 上监听，已中止切换以防锁死", port)
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	return true, nil
+}
+
+func fileModeOr(path string, fallback os.FileMode) os.FileMode {
+	if st, err := os.Stat(path); err == nil && st.Mode().Perm() != 0 {
+		return st.Mode().Perm()
+	}
+	return fallback
+}
+
+func writeLinuxSSHPort(port string) (bool, error) {
 	files := linuxSSHConfigFiles()
 	mainRaw, err := os.ReadFile(linuxSSHConfig)
 	if err != nil {
-		return fmt.Errorf("读取 sshd_config: %w", err)
+		return false, fmt.Errorf("读取 sshd_config: %w", err)
 	}
 	useDropin := sshConfigIncludesDropins(string(mainRaw))
 	if st, err := os.Stat(linuxSSHDropinDir); err != nil || !st.IsDir() {
 		useDropin = false
 	}
+	changed := false
 	for _, path := range files {
+		if !useDropin && filepath.Clean(path) == filepath.Clean(linuxSSHConfig) {
+			continue
+		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -178,17 +337,21 @@ func writeLinuxSSHPort(port string) error {
 		if next == string(raw) {
 			continue
 		}
-		if err := os.WriteFile(path, []byte(next), 0o644); err != nil {
-			return err
+		changed = true
+		if err := os.WriteFile(path, []byte(next), fileModeOr(path, 0o600)); err != nil {
+			return changed, err
 		}
 	}
 	if useDropin {
 		if err := os.MkdirAll(linuxSSHDropinDir, 0o755); err != nil {
-			return err
+			return changed, err
 		}
-		return os.WriteFile(filepath.Join(linuxSSHDropinDir, plusSSHDropin), []byte(plusSSHDropinBody(port)), 0o644)
+		changed = true
+		dropin := filepath.Join(linuxSSHDropinDir, plusSSHDropin)
+		return changed, os.WriteFile(dropin, []byte(plusSSHDropinBody(port)), fileModeOr(dropin, 0o600))
 	}
-	return os.WriteFile(linuxSSHConfig, []byte(rewriteSSHConfigPort(string(mainRaw), port)), 0o644)
+	changed = true
+	return changed, os.WriteFile(linuxSSHConfig, []byte(rewriteSSHConfigPort(string(mainRaw), port)), fileModeOr(linuxSSHConfig, 0o600))
 }
 
 func testSSHConfig() error {
@@ -200,14 +363,52 @@ func testSSHConfig() error {
 	return err
 }
 
+func signalMasterSSHDPid() bool {
+	for _, pidFile := range []string{"/run/sshd.pid", "/var/run/sshd.pid"} {
+		raw, err := os.ReadFile(pidFile)
+		if err != nil {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || pid <= 1 {
+			continue
+		}
+		comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+		if err != nil || strings.TrimSpace(string(comm)) != "sshd" {
+			continue
+		}
+		if err := syscall.Kill(pid, syscall.SIGHUP); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func reloadSSH() error {
-	if lookPath("systemctl") {
+	if systemdRunning() {
 		if _, err := runCmd(15*time.Second, "systemctl", "reload", "ssh"); err == nil {
 			return nil
 		}
 		if _, err := runCmd(15*time.Second, "systemctl", "reload", "sshd"); err == nil {
 			return nil
 		}
+		return fmt.Errorf("无法重载 sshd")
+	}
+	if lookPath("rc-service") {
+		if _, err := runCmd(15*time.Second, "rc-service", "sshd", "reload"); err == nil {
+			return nil
+		}
+	}
+	if lookPath("service") {
+		if _, err := runCmd(15*time.Second, "service", "ssh", "reload"); err == nil {
+			return nil
+		}
+		if _, err := runCmd(15*time.Second, "service", "sshd", "reload"); err == nil {
+			return nil
+		}
+	}
+	if signalMasterSSHDPid() {
+		return nil
 	}
 	if lookPath("pkill") {
 		if _, err := runCmd(cmdTimeout, "pkill", "-HUP", "-x", "sshd"); err == nil {
@@ -215,4 +416,30 @@ func reloadSSH() error {
 		}
 	}
 	return fmt.Errorf("无法重载 sshd")
+}
+
+func restartSSH() error {
+	if systemdRunning() {
+		if _, err := runCmd(15*time.Second, "systemctl", "restart", "ssh"); err == nil {
+			return nil
+		}
+		if _, err := runCmd(15*time.Second, "systemctl", "restart", "sshd"); err == nil {
+			return nil
+		}
+		return fmt.Errorf("无法重启 sshd")
+	}
+	if lookPath("rc-service") {
+		if _, err := runCmd(15*time.Second, "rc-service", "sshd", "restart"); err == nil {
+			return nil
+		}
+	}
+	if lookPath("service") {
+		if _, err := runCmd(15*time.Second, "service", "ssh", "restart"); err == nil {
+			return nil
+		}
+		if _, err := runCmd(15*time.Second, "service", "sshd", "restart"); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("无法重启 sshd")
 }

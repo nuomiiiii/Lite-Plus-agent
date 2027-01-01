@@ -1,13 +1,20 @@
 package update
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -15,28 +22,25 @@ import (
 	"time"
 
 	"github.com/blang/semver"
-	"github.com/nuomiiiii/lite-agent/cmd/flags"
+	flags_pkg "github.com/nuomiiiii/lite-agent/cmd/flags"
 	"github.com/nuomiiiii/lite-agent/dnsresolver"
 	"github.com/nuomiiiii/lite-agent/remotecontrol"
 )
 
 var (
-	CurrentVersion string = "0.2.2.3"
+	CurrentVersion string = "0.2.4.0"
 	// Repo is the Plus agent GitHub release channel. Do not point at Lite-agent.
 	Repo string = "nuomiiiii/Lite-Plus-agent"
 )
 
 const (
-	snapshotVersionPrefix     = "Snapshot-"
-	containerMarkerPath       = "/.lite-plus-agent-container"
-	liteContainerMarkerPath   = "/.lite-agent-container"
-	legacyContainerMarkerPath = "/.komari-agent-container"
-	releaseAssetPrefix        = "Lite-Plus-agent"
-	githubAPIBaseURL          = "https://api.github.com"
-	regularCheckInterval      = 6 * time.Hour
-	retryCheckInterval        = 15 * time.Minute
-	assetDownloadTimeout      = 10 * time.Minute
-	streamCopyBufSize         = 32 * 1024
+	snapshotVersionPrefix   = "Snapshot-"
+	containerMarkerPath     = "/.lite-plus-agent-container"
+	liteContainerMarkerPath = "/.lite-agent-container"
+	releaseAssetPrefix      = "Lite-Plus-agent"
+	githubAPIBaseURL        = "https://api.github.com"
+	regularCheckInterval    = 6 * time.Hour
+	retryCheckInterval      = 15 * time.Minute
 )
 
 type buildTrack int
@@ -61,6 +65,7 @@ type githubReleaseAsset struct {
 	ID                 int64  `json:"id"`
 	Name               string `json:"name"`
 	Size               int    `json:"size"`
+	Digest             string `json:"digest"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
@@ -71,6 +76,7 @@ type snapshotReleaseCandidate struct {
 	HTMLURL     string
 	PublishedAt time.Time
 	Asset       githubReleaseAsset
+	ChecksumURL string
 }
 
 type stableReleaseCandidate struct {
@@ -81,6 +87,7 @@ type stableReleaseCandidate struct {
 	HTMLURL     string
 	PublishedAt time.Time
 	Asset       githubReleaseAsset
+	ChecksumURL string
 	HasAsset    bool
 }
 
@@ -130,21 +137,6 @@ func parseVersion(ver string) (comparableVersion, error) {
 		return comparableVersion{}, err
 	}
 	return comparableVersion{base: base, revision: revision, explicitRevision: true}, nil
-}
-
-// BumpPatch adds one to the fourth Plus-agent segment (0.0.0.1 → 0.0.0.2).
-func BumpPatch(version string) (string, error) {
-	parsed, err := parseVersion(version)
-	if err != nil {
-		return "", err
-	}
-	if !parsed.explicitRevision {
-		return "", fmt.Errorf("plus-agent version %q must have four numeric segments", version)
-	}
-	parsed.revision++
-	parsed.base.Pre = nil
-	parsed.base.Build = nil
-	return parsed.String(), nil
 }
 
 // compareVersions keeps the historical 2.1.x same-release suffix ordering.
@@ -201,6 +193,21 @@ func versionPatchOrder(version comparableVersion) (basePatch, revision uint64) {
 	return version.base.Patch, version.revision
 }
 
+// BumpPatch adds one to the fourth Plus-agent segment (0.0.0.1 -> 0.0.0.2).
+func BumpPatch(version string) (string, error) {
+	parsed, err := parseVersion(version)
+	if err != nil {
+		return "", err
+	}
+	if !parsed.explicitRevision {
+		return "", fmt.Errorf("plus-agent version %q must have four numeric segments", version)
+	}
+	parsed.revision++
+	parsed.base.Pre = nil
+	parsed.base.Build = nil
+	return parsed.String(), nil
+}
+
 // needUpdate reports whether latest is newer than current.
 func needUpdate(current, latest comparableVersion) bool {
 	return compareVersions(latest, current) > 0
@@ -213,34 +220,33 @@ func detectBuildTrack(version string) buildTrack {
 	return stableTrack
 }
 
-func assetName(prefix, goos, goarch string) string {
-	name := fmt.Sprintf("%s-%s-%s", prefix, goos, goarch)
+func expectedAssetName(goos, goarch string) string {
+	name := fmt.Sprintf("%s-%s-%s", releaseAssetPrefix, goos, goarch)
 	if goos == "windows" {
 		name += ".exe"
 	}
 	return name
 }
 
-func expectedAssetName(goos, goarch string) string {
-	return assetName(releaseAssetPrefix, goos, goarch)
-}
-
-func expectedAssetNames(goos, goarch string) []string {
-	return []string{expectedAssetName(goos, goarch)}
-}
-
-func findReleaseAsset(release githubRelease, assetNames ...string) (githubReleaseAsset, bool) {
-	for _, assetName := range assetNames {
-		for _, asset := range release.Assets {
-			if asset.Name == assetName {
-				return asset, true
-			}
+func findReleaseAsset(release githubRelease, assetName string) (githubReleaseAsset, bool) {
+	for _, asset := range release.Assets {
+		if asset.Name == assetName {
+			return asset, true
 		}
 	}
 	return githubReleaseAsset{}, false
 }
 
-func selectLatestSnapshotRelease(releases []githubRelease, assetNames ...string) (snapshotReleaseCandidate, bool) {
+func findChecksumAssetURL(release githubRelease) string {
+	for _, asset := range release.Assets {
+		if strings.EqualFold(asset.Name, "SHA256SUMS") || strings.EqualFold(asset.Name, "SHA256SUMS.txt") {
+			return asset.BrowserDownloadURL
+		}
+	}
+	return ""
+}
+
+func selectLatestSnapshotRelease(releases []githubRelease, assetName string) (snapshotReleaseCandidate, bool) {
 	var latest snapshotReleaseCandidate
 	found := false
 
@@ -249,7 +255,7 @@ func selectLatestSnapshotRelease(releases []githubRelease, assetNames ...string)
 			continue
 		}
 
-		asset, ok := findReleaseAsset(release, assetNames...)
+		asset, ok := findReleaseAsset(release, assetName)
 		if !ok {
 			continue
 		}
@@ -261,6 +267,7 @@ func selectLatestSnapshotRelease(releases []githubRelease, assetNames ...string)
 			HTMLURL:     release.HTMLURL,
 			PublishedAt: release.PublishedAt,
 			Asset:       asset,
+			ChecksumURL: findChecksumAssetURL(release),
 		}
 
 		if !found ||
@@ -274,7 +281,7 @@ func selectLatestSnapshotRelease(releases []githubRelease, assetNames ...string)
 	return latest, found
 }
 
-func selectLatestStableRelease(releases []githubRelease, assetNames ...string) (stableReleaseCandidate, bool) {
+func selectLatestStableRelease(releases []githubRelease, assetName string) (stableReleaseCandidate, bool) {
 	var latest stableReleaseCandidate
 	found := false
 
@@ -291,7 +298,7 @@ func selectLatestStableRelease(releases []githubRelease, assetNames ...string) (
 			continue
 		}
 
-		asset, hasAsset := findReleaseAsset(release, assetNames...)
+		asset, hasAsset := findReleaseAsset(release, assetName)
 		latest = stableReleaseCandidate{
 			Version:     version,
 			TagName:     release.TagName,
@@ -300,6 +307,7 @@ func selectLatestStableRelease(releases []githubRelease, assetNames ...string) (
 			HTMLURL:     release.HTMLURL,
 			PublishedAt: release.PublishedAt,
 			Asset:       asset,
+			ChecksumURL: findChecksumAssetURL(release),
 			HasAsset:    hasAsset,
 		}
 		found = true
@@ -312,8 +320,10 @@ func snapshotNeedsUpdate(currentVersion string, latest snapshotReleaseCandidate)
 	return currentVersion != latest.TagName
 }
 
-func isContainerAgent() bool {
-	for _, marker := range []string{containerMarkerPath, liteContainerMarkerPath, legacyContainerMarkerPath} {
+var isContainerAgent = defaultIsContainerAgent
+
+func defaultIsContainerAgent() bool {
+	for _, marker := range []string{containerMarkerPath, liteContainerMarkerPath} {
 		if _, err := os.Stat(marker); err == nil {
 			return true
 		}
@@ -341,10 +351,31 @@ func splitRepoSlug(slug string) (string, string, error) {
 	return parts[0], parts[1], nil
 }
 
+const (
+	maxGitHubReleasePages = 10
+	maxGitHubAPIBodyBytes = 16 << 20
+	maxChecksumFileBytes  = 1 << 20
+)
+
+func newGitHubGetRequest(rawURL, accept string) (*http.Request, error) {
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Lite-Plus-agent")
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	if token := os.Getenv("GITHUB_TOKEN"); token != "" && isGitHubTokenHost(req.URL.Hostname()) {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return req, nil
+}
+
 func listGitHubReleases(owner, repo string) ([]githubRelease, error) {
 	var releases []githubRelease
 
-	for page := 1; ; page++ {
+	for page := 1; page <= maxGitHubReleasePages; page++ {
 		endpoint := fmt.Sprintf(
 			"%s/repos/%s/%s/releases?per_page=100&page=%d",
 			githubAPIBaseURL,
@@ -352,18 +383,13 @@ func listGitHubReleases(owner, repo string) ([]githubRelease, error) {
 			url.PathEscape(repo),
 			page,
 		)
-		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		req, err := newGitHubGetRequest(endpoint, "application/vnd.github+json")
 		if err != nil {
 			return nil, fmt.Errorf("failed to create GitHub releases request: %w", err)
 		}
 
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("User-Agent", "Lite-Plus-agent")
-		if token := os.Getenv("GITHUB_TOKEN"); token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-
-		resp, err := http.DefaultClient.Do(req)
+		client := newUpdateClient(60 * time.Second)
+		resp, err := client.Do(req)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list GitHub releases: %w", err)
 		}
@@ -375,7 +401,7 @@ func listGitHubReleases(owner, repo string) ([]githubRelease, error) {
 		}
 
 		var pageReleases []githubRelease
-		if err := json.NewDecoder(resp.Body).Decode(&pageReleases); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxGitHubAPIBodyBytes)).Decode(&pageReleases); err != nil {
 			_ = resp.Body.Close()
 			return nil, fmt.Errorf("failed to decode GitHub releases response: %w", err)
 		}
@@ -386,6 +412,7 @@ func listGitHubReleases(owner, repo string) ([]githubRelease, error) {
 			return releases, nil
 		}
 	}
+	return releases, nil
 }
 
 func currentExecutablePath() (string, error) {
@@ -393,7 +420,7 @@ func currentExecutablePath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if runtime.GOOS == "windows" && !strings.HasSuffix(cmdPath, ".exe") {
+	if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(cmdPath), ".exe") {
 		cmdPath += ".exe"
 	}
 
@@ -412,32 +439,383 @@ func currentExecutablePath() (string, error) {
 	return cmdPath, nil
 }
 
-type releaseAssetDownload struct {
-	Owner         string
-	Repo          string
-	AssetID       int64
-	AssetURL      string
-	AssetByteSize int
+type releaseDownloadTarget struct {
+	TagName        string
+	AssetName      string
+	AssetURL       string
+	AssetByteSize  int
+	ExpectedSHA256 string
+	ChecksumURL    string
 }
 
-func releaseDownloadFromSnapshot(owner, repo string, candidate snapshotReleaseCandidate) *releaseAssetDownload {
-	return &releaseAssetDownload{
-		Owner:         owner,
-		Repo:          repo,
-		AssetID:       candidate.Asset.ID,
-		AssetURL:      candidate.Asset.BrowserDownloadURL,
-		AssetByteSize: candidate.Asset.Size,
+const (
+	maxAgentBinaryBytes        = 128 << 20
+	maxUpdateRedirects         = 10
+	agentBinaryDownloadTimeout = 10 * time.Minute
+)
+
+var (
+	newUpdateClient               = newUpdateHTTPClient
+	allowInsecureUpdateURLForTest = false
+)
+
+func isGitHubTokenHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "api.github.com" || h == "github.com"
+}
+
+func isAllowedReleaseAssetHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch h {
+	case "github.com",
+		"api.github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		"github-releases.githubusercontent.com":
+		return true
+	default:
+		return false
 	}
 }
 
-func releaseDownloadFromStable(owner, repo string, candidate stableReleaseCandidate) *releaseAssetDownload {
-	return &releaseAssetDownload{
-		Owner:         owner,
-		Repo:          repo,
-		AssetID:       candidate.Asset.ID,
-		AssetURL:      candidate.Asset.BrowserDownloadURL,
-		AssetByteSize: candidate.Asset.Size,
+func validateReleaseAssetURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid release asset URL: %w", err)
 	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("release asset URL missing host")
+	}
+	if !allowInsecureUpdateURLForTest {
+		if !strings.EqualFold(u.Scheme, "https") {
+			return nil, fmt.Errorf("refusing non-HTTPS release asset URL scheme %q", u.Scheme)
+		}
+		if !isAllowedReleaseAssetHost(u.Hostname()) {
+			return nil, fmt.Errorf("refusing release asset download from untrusted host %q", u.Hostname())
+		}
+		if strings.EqualFold(u.Hostname(), "github.com") {
+			if err := validateGitHubReleasePath(u.Path); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return u, nil
+}
+
+func validateGitHubReleasePath(rawPath string) error {
+	if strings.Contains(rawPath, "..") || strings.Contains(strings.ToLower(rawPath), "%2e") {
+		return fmt.Errorf("refusing GitHub URL containing path traversal: %q", rawPath)
+	}
+	cleaned := path.Clean("/" + strings.TrimPrefix(rawPath, "/"))
+	if owner, repo, slugErr := splitRepoSlug(Repo); slugErr == nil {
+		expectedPrefix := strings.ToLower(fmt.Sprintf("/%s/%s/releases/download/", owner, repo))
+		if !strings.HasPrefix(strings.ToLower(cleaned), expectedPrefix) {
+			return fmt.Errorf("refusing GitHub URL outside %s/%s releases: %q", owner, repo, rawPath)
+		}
+	}
+	return nil
+}
+
+func parseSHA256Digest(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "sha256:")
+	if len(s) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func parseSHA256SumsForAsset(body []byte, assetName string) (string, error) {
+	assetName = strings.TrimSpace(assetName)
+	if assetName == "" {
+		return "", errors.New("missing asset name for checksum lookup")
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		name = strings.TrimPrefix(name, "./")
+		if name == assetName {
+			if digest := parseSHA256Digest(fields[0]); digest != "" {
+				return digest, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("SHA256SUMS does not contain a valid digest for %q", assetName)
+}
+
+func fetchExpectedSHA256FromSums(checksumURL, assetName string) (string, error) {
+	parsedURL, err := validateReleaseAssetURL(checksumURL)
+	if err != nil {
+		return "", err
+	}
+	req, err := newGitHubGetRequest(parsedURL.String(), "")
+	if err != nil {
+		return "", fmt.Errorf("create SHA256SUMS request: %w", err)
+	}
+	client := newUpdateClient(60 * time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("download SHA256SUMS: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("SHA256SUMS returned status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read SHA256SUMS: %w", err)
+	}
+	if len(data) > maxChecksumFileBytes {
+		return "", errors.New("SHA256SUMS exceeds size limit")
+	}
+	return parseSHA256SumsForAsset(data, assetName)
+}
+
+func hasValidExecutableMagic(header []byte, goos string) bool {
+	switch goos {
+	case "linux", "freebsd":
+		return len(header) >= 4 && bytes.Equal(header[:4], []byte{0x7f, 'E', 'L', 'F'})
+	case "windows":
+		return len(header) >= 2 && header[0] == 'M' && header[1] == 'Z'
+	case "darwin":
+		if len(header) < 4 {
+			return false
+		}
+		magics := [][]byte{
+			{0xfe, 0xed, 0xfa, 0xce},
+			{0xfe, 0xed, 0xfa, 0xcf},
+			{0xce, 0xfa, 0xed, 0xfe},
+			{0xcf, 0xfa, 0xed, 0xfe},
+			{0xca, 0xfe, 0xba, 0xbe},
+			{0xbe, 0xba, 0xfe, 0xca},
+		}
+		for _, m := range magics {
+			if bytes.Equal(header[:4], m) {
+				return true
+			}
+		}
+		return false
+	default:
+		return len(header) > 0
+	}
+}
+
+func newUpdateHTTPClient(timeout time.Duration) *http.Client {
+	// Always use strict TLS verification for GitHub self-update even if the
+	// agent uses --ignore-unsafe-cert to talk to a self-signed Lite panel.
+	base := dnsresolver.GetStrictHTTPClient(timeout)
+	cloned := *base
+	cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxUpdateRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxUpdateRedirects)
+		}
+		if _, err := validateReleaseAssetURL(req.URL.String()); err != nil {
+			return fmt.Errorf("redirect blocked: %w", err)
+		}
+		if !isGitHubTokenHost(req.URL.Hostname()) {
+			req.Header.Del("Authorization")
+		}
+		return nil
+	}
+	return &cloned
+}
+
+func newReleaseDownloadTarget(tagName string, asset githubReleaseAsset, checksumURL string) *releaseDownloadTarget {
+	return &releaseDownloadTarget{
+		TagName:        tagName,
+		AssetName:      asset.Name,
+		AssetURL:       asset.BrowserDownloadURL,
+		AssetByteSize:  asset.Size,
+		ExpectedSHA256: parseSHA256Digest(asset.Digest),
+		ChecksumURL:    checksumURL,
+	}
+}
+
+func releaseDownloadFromSnapshot(candidate snapshotReleaseCandidate) *releaseDownloadTarget {
+	return newReleaseDownloadTarget(candidate.TagName, candidate.Asset, candidate.ChecksumURL)
+}
+
+func releaseDownloadFromStable(candidate stableReleaseCandidate) *releaseDownloadTarget {
+	return newReleaseDownloadTarget(candidate.TagName, candidate.Asset, candidate.ChecksumURL)
+}
+
+func resolveExpectedSHA256(rel *releaseDownloadTarget) (string, error) {
+	if digest := parseSHA256Digest(rel.ExpectedSHA256); digest != "" {
+		return digest, nil
+	}
+	if strings.TrimSpace(rel.ChecksumURL) != "" {
+		return fetchExpectedSHA256FromSums(rel.ChecksumURL, rel.AssetName)
+	}
+	return "", errors.New("release asset is missing SHA-256 digest and SHA256SUMS")
+}
+
+type prefixCaptureWriter struct {
+	max int
+	buf []byte
+}
+
+func (w *prefixCaptureWriter) Write(p []byte) (int, error) {
+	if remain := w.max - len(w.buf); remain > 0 {
+		if len(p) < remain {
+			remain = len(p)
+		}
+		w.buf = append(w.buf, p[:remain]...)
+	}
+	return len(p), nil
+}
+
+func downloadAndReplaceBinary(rel *releaseDownloadTarget, cmdPath string) error {
+	if rel == nil || strings.TrimSpace(rel.AssetURL) == "" {
+		return fmt.Errorf("empty release asset URL")
+	}
+	if rel.AssetByteSize > maxAgentBinaryBytes {
+		return fmt.Errorf("release asset size %d exceeds maximum allowed %d bytes", rel.AssetByteSize, maxAgentBinaryBytes)
+	}
+	parsedURL, err := validateReleaseAssetURL(rel.AssetURL)
+	if err != nil {
+		return err
+	}
+	expectedSHA256, shaErr := resolveExpectedSHA256(rel)
+	if shaErr != nil {
+		return fmt.Errorf("cannot verify release asset integrity: %w", shaErr)
+	}
+
+	req, err := newGitHubGetRequest(parsedURL.String(), "application/octet-stream")
+	if err != nil {
+		return fmt.Errorf("create download request: %w", err)
+	}
+
+	client := newUpdateClient(agentBinaryDownloadTimeout)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("download release asset: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("download returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	dir := filepath.Dir(cmdPath)
+	mode := os.FileMode(0o755)
+	if info, statErr := os.Stat(cmdPath); statErr == nil && info.Mode().Perm() != 0 {
+		mode = info.Mode().Perm()
+	}
+
+	tmpFile, err := os.CreateTemp(dir, ".lite-plus-agent-update-*")
+	if err != nil {
+		return fmt.Errorf("create temp binary: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	headerCap := &prefixCaptureWriter{max: 4}
+	written, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher, headerCap), io.LimitReader(resp.Body, maxAgentBinaryBytes+1))
+	if copyErr != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp binary: %w", copyErr)
+	}
+	headerBuf := headerCap.buf
+	headerLen := len(headerBuf)
+
+	if runtime.GOOS != "windows" {
+		if err := tmpFile.Chmod(mode); err != nil {
+			_ = tmpFile.Close()
+			return fmt.Errorf("chmod temp binary: %w", err)
+		}
+	}
+	syncErr := tmpFile.Sync()
+	closeErr := tmpFile.Close()
+	if syncErr != nil {
+		return fmt.Errorf("sync temp binary: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close temp binary: %w", closeErr)
+	}
+	if written == 0 {
+		return fmt.Errorf("downloaded asset is empty")
+	}
+	if written > maxAgentBinaryBytes {
+		return fmt.Errorf("downloaded asset exceeds maximum allowed size")
+	}
+	if rel.AssetByteSize > 0 && written != int64(rel.AssetByteSize) {
+		return fmt.Errorf("downloaded asset size mismatch: got %d, want %d", written, rel.AssetByteSize)
+	}
+	if !hasValidExecutableMagic(headerBuf[:headerLen], runtime.GOOS) {
+		return fmt.Errorf("downloaded asset does not have a valid %s executable header", runtime.GOOS)
+	}
+	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(actualSHA256), []byte(expectedSHA256)) != 1 {
+		return fmt.Errorf("downloaded asset sha256 mismatch: got %s, want %s", actualSHA256, expectedSHA256)
+	}
+
+	if err := atomicSwapExecutable(tmpPath, cmdPath); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
+}
+
+func cleanupStaleOldExecutables(cmdPath string) {
+	dir := filepath.Dir(cmdPath)
+	prefix := "." + filepath.Base(cmdPath) + ".old"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() && (name == prefix || strings.HasPrefix(name, prefix+".")) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
+func randomHexSuffix(numBytes int) string {
+	b := make([]byte, numBytes)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b)
+}
+
+func atomicSwapExecutable(tmpPath, cmdPath string) error {
+	if runtime.GOOS != "windows" {
+		if err := os.Rename(tmpPath, cmdPath); err != nil {
+			return fmt.Errorf("replace executable: %w", err)
+		}
+		return nil
+	}
+	// On Windows, a running executable cannot be overwritten directly,
+	// but it can be renamed out of the way in the same directory.
+	// Use a unique .old.<pid>.<rand> suffix so a locked old binary from an
+	// earlier run does not block subsequent self-updates.
+	cleanupStaleOldExecutables(cmdPath)
+	oldPath := filepath.Join(filepath.Dir(cmdPath), fmt.Sprintf(".%s.old.%d.%s", filepath.Base(cmdPath), os.Getpid(), randomHexSuffix(4)))
+	if err := os.Rename(cmdPath, oldPath); err != nil {
+		return fmt.Errorf("move running executable aside: %w", err)
+	}
+	if err := os.Rename(tmpPath, cmdPath); err != nil {
+		if restoreErr := os.Rename(oldPath, cmdPath); restoreErr != nil {
+			return fmt.Errorf("install new executable: %w", errors.Join(err, fmt.Errorf("rollback original executable: %w", restoreErr)))
+		}
+		return fmt.Errorf("install new executable: %w", err)
+	}
+	_ = os.Remove(oldPath)
+	return nil
 }
 
 func nextCheckDelay(lastCheckFailed bool) time.Duration {
@@ -463,19 +841,24 @@ func DoUpdateWorks(initialCheckFailed bool) {
 }
 
 func checkAndUpdateStable(currentVersion comparableVersion) error {
-	owner, repo, releases, err := listUpdateReleases()
+	if isContainerAgent() {
+		log.Println("Agent is running in a container; skip binary self-update. Pull and recreate the container image instead.")
+		return nil
+	}
+
+	_, _, releases, err := listUpdateReleases()
 	if err != nil {
 		return err
 	}
 
-	assetNames := expectedAssetNames(runtime.GOOS, runtime.GOARCH)
-	latest, found := selectLatestStableRelease(releases, assetNames...)
+	assetName := expectedAssetName(runtime.GOOS, runtime.GOARCH)
+	latest, found := selectLatestStableRelease(releases, assetName)
 	if !found || !needUpdate(currentVersion, latest.Version) {
 		log.Println("Current version is the latest:", CurrentVersion)
 		return nil
 	}
 	if !latest.HasAsset {
-		return fmt.Errorf("release %s is available, but asset %s is not ready; retry in %s", latest.TagName, strings.Join(assetNames, " or "), retryCheckInterval)
+		return fmt.Errorf("release %s is available, but asset %s is not ready; retry in %s", latest.TagName, assetName, retryCheckInterval)
 	}
 
 	cmdPath, err := currentExecutablePath()
@@ -484,7 +867,7 @@ func checkAndUpdateStable(currentVersion comparableVersion) error {
 	}
 
 	log.Printf("Will update %s from %s to %s\n", cmdPath, CurrentVersion, latest.TagName)
-	if err := replaceAgentBinary(releaseDownloadFromStable(owner, repo, latest), cmdPath); err != nil {
+	if err := replaceAgentBinary(releaseDownloadFromStable(latest), cmdPath); err != nil {
 		return fmt.Errorf("failed to update to stable release %s: %w", latest.TagName, err)
 	}
 	log.Printf("Successfully updated to version %s\n", latest.Version)
@@ -498,15 +881,15 @@ func checkAndUpdateSnapshot() error {
 		return nil
 	}
 
-	owner, repo, releases, err := listUpdateReleases()
+	_, _, releases, err := listUpdateReleases()
 	if err != nil {
 		return err
 	}
 
-	assetNames := expectedAssetNames(runtime.GOOS, runtime.GOARCH)
-	latest, found := selectLatestSnapshotRelease(releases, assetNames...)
+	assetName := expectedAssetName(runtime.GOOS, runtime.GOARCH)
+	latest, found := selectLatestSnapshotRelease(releases, assetName)
 	if !found {
-		log.Printf("No suitable snapshot release asset was found for %s. Current snapshot is considered up-to-date.", strings.Join(assetNames, " or "))
+		log.Printf("No suitable snapshot release asset was found for %s. Current snapshot is considered up-to-date.", assetName)
 		return nil
 	}
 
@@ -521,7 +904,7 @@ func checkAndUpdateSnapshot() error {
 	}
 
 	log.Printf("Will update %s from snapshot %s to %s\n", cmdPath, CurrentVersion, latest.TagName)
-	if err := replaceAgentBinary(releaseDownloadFromSnapshot(owner, repo, latest), cmdPath); err != nil {
+	if err := replaceAgentBinary(releaseDownloadFromSnapshot(latest), cmdPath); err != nil {
 		return fmt.Errorf("failed to update to snapshot %s: %w", latest.TagName, err)
 	}
 
@@ -549,9 +932,20 @@ func CheckAndUpdate() error {
 		log.Println("Automatic updates are disabled: Plus update channel is not configured.")
 		return nil
 	}
+	if runtime.GOOS == "windows" {
+		if exe, err := currentExecutablePath(); err == nil {
+			cleanupStaleOldExecutables(exe)
+		}
+	}
+	if isContainerAgent() {
+		if detectBuildTrack(CurrentVersion) == snapshotTrack {
+			log.Println("Snapshot agent is running in a container; skip binary self-update. Refresh the ghcr.io image tagged 'snapshot' instead.")
+		} else {
+			log.Println("Agent is running in a container; skip binary self-update. Pull and recreate the container image instead.")
+		}
+		return nil
+	}
 	log.Println("Checking update...")
-
-	http.DefaultClient = dnsresolver.GetHTTPClient(60 * time.Second)
 
 	if detectBuildTrack(CurrentVersion) == snapshotTrack {
 		return checkAndUpdateSnapshot()
@@ -571,164 +965,10 @@ func persistRemoteControlBeforeReplace(cmdPath string) error {
 
 var (
 	persistRemoteControlState = persistRemoteControlBeforeReplace
-	assetAPIBaseURL           = githubAPIBaseURL
-	assetHTTPClient           = func() *http.Client {
-		return dnsresolver.GetHTTPClient(assetDownloadTimeout)
-	}
-	updateBinaryTo = streamUpdateBinaryTo
+	updateBinaryTo            = downloadAndReplaceBinary
 )
 
-// streamUpdateBinaryTo downloads the release asset directly to a temporary file
-// beside cmdPath and atomically swaps it into place. It streams through a 32KiB
-// buffer so 128MiB/256MiB hosts do not OOM during self-update.
-func streamUpdateBinaryTo(rel *releaseAssetDownload, cmdPath string) error {
-	if rel == nil {
-		return fmt.Errorf("release asset download metadata is nil")
-	}
-	if strings.TrimSpace(cmdPath) == "" {
-		return fmt.Errorf("target executable path is empty")
-	}
-
-	token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
-	downloadURL := strings.TrimSpace(rel.AssetURL)
-	useAPIAuth := false
-	if token != "" && rel.Owner != "" && rel.Repo != "" && rel.AssetID > 0 {
-		downloadURL = fmt.Sprintf(
-			"%s/repos/%s/%s/releases/assets/%d",
-			strings.TrimRight(assetAPIBaseURL, "/"),
-			url.PathEscape(rel.Owner),
-			url.PathEscape(rel.Repo),
-			rel.AssetID,
-		)
-		useAPIAuth = true
-	}
-	if downloadURL == "" {
-		return fmt.Errorf("release asset URL is empty")
-	}
-
-	req, err := http.NewRequest(http.MethodGet, downloadURL, nil)
-	if err != nil {
-		return fmt.Errorf("create download request: %w", err)
-	}
-	req.Header.Set("Accept", "application/octet-stream")
-	req.Header.Set("User-Agent", "Lite-Plus-agent")
-	if useAPIAuth {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	baseClient := assetHTTPClient()
-	client := *baseClient
-	prevRedirect := baseClient.CheckRedirect
-	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
-		if len(via) > 0 && !strings.EqualFold(r.URL.Host, via[0].URL.Host) {
-			r.Header.Del("Authorization")
-		}
-		if prevRedirect != nil {
-			return prevRedirect(r, via)
-		}
-		if len(via) >= 10 {
-			return fmt.Errorf("stopped after 10 redirects")
-		}
-		return nil
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("download release asset: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("download release asset returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	targetMode := os.FileMode(0o755)
-	if st, statErr := os.Stat(cmdPath); statErr == nil {
-		targetMode = st.Mode().Perm()
-		if targetMode == 0 {
-			targetMode = 0o755
-		}
-	}
-
-	updateDir := filepath.Dir(cmdPath)
-	baseName := filepath.Base(cmdPath)
-	tmpFile, err := os.CreateTemp(updateDir, fmt.Sprintf(".%s.new-*", baseName))
-	if err != nil {
-		return fmt.Errorf("create temporary update file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	keepTmp := false
-	defer func() {
-		if tmpFile != nil {
-			_ = tmpFile.Close()
-		}
-		if !keepTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	buf := make([]byte, streamCopyBufSize)
-	written, err := io.CopyBuffer(tmpFile, resp.Body, buf)
-	if err != nil {
-		return fmt.Errorf("stream release asset to disk: %w", err)
-	}
-	if written <= 0 {
-		return fmt.Errorf("downloaded release asset is empty")
-	}
-	if rel.AssetByteSize > 0 && written != int64(rel.AssetByteSize) {
-		return fmt.Errorf("incomplete release download: got %d bytes, want %d", written, rel.AssetByteSize)
-	}
-	if resp.ContentLength > 0 && written != resp.ContentLength {
-		return fmt.Errorf("incomplete release download: got %d bytes, want %d", written, resp.ContentLength)
-	}
-	if err := tmpFile.Chmod(targetMode); err != nil {
-		return fmt.Errorf("chmod temporary update file: %w", err)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		return fmt.Errorf("sync temporary update file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		tmpFile = nil
-		return fmt.Errorf("close temporary update file: %w", err)
-	}
-	tmpFile = nil
-
-	if err := swapExecutableFile(tmpPath, cmdPath); err != nil {
-		return err
-	}
-	keepTmp = true
-	return nil
-}
-
-func swapExecutableFile(newPath, cmdPath string) error {
-	if runtime.GOOS != "windows" {
-		if err := os.Rename(newPath, cmdPath); err != nil {
-			return fmt.Errorf("replace executable %q: %w", cmdPath, err)
-		}
-		return nil
-	}
-
-	oldPath := filepath.Join(filepath.Dir(cmdPath), fmt.Sprintf(".%s.old", filepath.Base(cmdPath)))
-	_ = os.Remove(oldPath)
-	hadOld := false
-	if _, err := os.Stat(cmdPath); err == nil {
-		if err := os.Rename(cmdPath, oldPath); err != nil {
-			return fmt.Errorf("move current executable aside: %w", err)
-		}
-		hadOld = true
-	}
-	if err := os.Rename(newPath, cmdPath); err != nil {
-		if hadOld {
-			_ = os.Rename(oldPath, cmdPath)
-		}
-		return fmt.Errorf("install new executable %q: %w", cmdPath, err)
-	}
-	_ = os.Remove(oldPath)
-	return nil
-}
-
-func replaceAgentBinary(rel *releaseAssetDownload, cmdPath string) error {
+func replaceAgentBinary(rel *releaseDownloadTarget, cmdPath string) error {
 	if err := persistRemoteControlState(cmdPath); err != nil {
 		return fmt.Errorf("persist remote-control state before replacing binary: %w", err)
 	}

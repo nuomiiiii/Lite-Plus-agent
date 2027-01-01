@@ -175,7 +175,7 @@ func ApplyProtectionConfig(cfg v2.ProtectionConfig) v2.ProtectionResultParams {
 	}
 	if !alreadyApplied {
 		if cfg.RuntimeEnabled {
-			if err := enableProtectionRuntimeLocked(state, false); err != nil {
+			if err := enableProtectionRuntimeLocked(state); err != nil {
 				state.RuntimeEnabled = false
 				_ = saveProtection(state)
 				_ = disableProtectionRuntimeLocked(state)
@@ -227,6 +227,13 @@ func ProtectionBan(reason v2.ProtectionBanReason, observed uint64) v2.Protection
 	if observed > 0 {
 		reason.ObservedRevision = observed
 	}
+	normIP, ok := v2.NormalizeProtectionIP(reason.IP)
+	if !ok {
+		result.Status = v2.ProtectionStatusError
+		result.Error = "invalid protection ip"
+		return result
+	}
+	reason.IP = normIP
 	if reason.GroupID != "" {
 		if snapshotCoversGroupEvent(state, reason.GroupID, observed) {
 			result.Status = v2.ProtectionStatusOK
@@ -396,8 +403,25 @@ func ApplyProtectionGroupSnapshot(snap v2.ProtectionGroupSnapshot) v2.Protection
 		kept = append(kept, reason)
 	}
 	state.Reasons = kept
+	normRevoked := make(map[string]v2.ProtectionRevoke, len(snap.Revoked))
+	for rawIP, rev := range snap.Revoked {
+		ip, ok := v2.NormalizeProtectionIP(rawIP)
+		if !ok {
+			continue
+		}
+		if existing, ok := normRevoked[ip]; ok && existing.Revision > rev.Revision {
+			continue
+		}
+		normRevoked[ip] = rev
+	}
+	snap.Revoked = normRevoked
 	now := time.Now().UTC()
 	for _, reason := range snap.Bans {
+		ip, ok := v2.NormalizeProtectionIP(reason.IP)
+		if !ok {
+			continue
+		}
+		reason.IP = ip
 		if expiredReason(reason, now) {
 			continue
 		}
@@ -484,7 +508,7 @@ func restoreProtectionLocked(force bool) error {
 		return nil
 	}
 	if !protectionTableLive() {
-		if err := enableProtectionRuntimeLocked(state, true); err != nil {
+		if err := enableProtectionRuntimeLocked(state); err != nil {
 			noteProtectionEnableFail()
 			return err
 		}
@@ -772,10 +796,14 @@ func latestExpiry(reasons []v2.ProtectionBanReason, ip string, now time.Time) ti
 func activeIPs(state *persistedProtection, now time.Time) map[string]time.Duration {
 	out := map[string]time.Duration{}
 	for _, reason := range state.Reasons {
-		if expiredReason(reason, now) || isWhitelisted(state, reason.IP) {
+		ip, ok := v2.NormalizeProtectionIP(reason.IP)
+		if !ok {
 			continue
 		}
-		out[reason.IP] = laterTimeout(out[reason.IP], remainingTimeout(reason, now))
+		if expiredReason(reason, now) || isWhitelisted(state, ip) {
+			continue
+		}
+		out[ip] = laterTimeout(out[ip], remainingTimeout(reason, now))
 	}
 	return out
 }

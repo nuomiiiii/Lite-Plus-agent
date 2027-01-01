@@ -81,8 +81,11 @@ func selectTerminalShell(passwdShell string, lookup func(string) bool) (string, 
 // bash 只加 -i 时，readline 会补命令名（shut → shutdown），
 // 但 ip 这类子命令要 bash-completion。很多系统把这段挂在登录 profile 上，
 // 非登录的交互 shell 读不到。这里在最终的 bash 里补加载，不改成登录 shell。
-const bashCompletionExec = `rc="$HOME/.cache/lite-agent/bashrc"
-mkdir -p "$HOME/.cache/lite-agent" && cat > "$rc" << 'LITE_BASHRC'
+const bashCompletionExec = `if [ -n "$HOME" ]; then
+  rc="$HOME/.cache/lite-agent/bashrc"
+  if mkdir -p "$HOME/.cache/lite-agent" 2>/dev/null; then
+    tmp="$rc.tmp.$$"
+    if cat > "$tmp" << 'LITE_BASHRC'
 if [ -f /etc/bash.bashrc ]; then
   . /etc/bash.bashrc
 fi
@@ -99,15 +102,27 @@ if ! type _completion_loader >/dev/null 2>&1 && ! type __load_completion >/dev/n
   fi
 fi
 LITE_BASHRC
-# bash 先扫长选项，遇到 -i 就停。--rcfile 必须写在 -i 前面，否则会被当成非法短选项并退出。
-if [ -f "$rc" ]; then
-  exec "$1" --rcfile "$rc" -i
+    then
+      if ! mv -f "$tmp" "$rc" 2>/dev/null; then
+        rm -f "$tmp"
+      fi
+    else
+      rm -f "$tmp"
+    fi
+  fi
+  # bash 先扫长选项，遇到 -i 就停。--rcfile 必须写在 -i 前面，否则会被当成非法短选项并退出。
+  if [ -f "$rc" ]; then
+    exec "$1" --rcfile "$rc" -i
+  fi
 fi
 exec "$1" -i`
 
 // zsh 没有 compinit 时同样只补命令名。用单独的 ZDOTDIR 接上用户的 zshrc，再初始化补全。
-const zshCompletionExec = `rcdir="$HOME/.cache/lite-agent/zsh"
-mkdir -p "$rcdir" && cat > "$rcdir/.zshrc" << 'LITE_ZSHRC'
+const zshCompletionExec = `if [ -n "$HOME" ]; then
+  rcdir="$HOME/.cache/lite-agent/zsh"
+  if mkdir -p "$rcdir" 2>/dev/null; then
+    tmp="$rcdir/.zshrc.tmp.$$"
+    if cat > "$tmp" << 'LITE_ZSHRC'
 if [ -n "$LITE_AGENT_ZSHRC" ]; then
   return
 fi
@@ -118,8 +133,17 @@ fi
 autoload -Uz compinit
 compinit -u
 LITE_ZSHRC
-if [ -f "$rcdir/.zshrc" ]; then
-  ZDOTDIR="$rcdir" exec "$1" -i
+    then
+      if ! mv -f "$tmp" "$rcdir/.zshrc" 2>/dev/null; then
+        rm -f "$tmp"
+      fi
+    else
+      rm -f "$tmp"
+    fi
+  fi
+  if [ -f "$rcdir/.zshrc" ]; then
+    ZDOTDIR="$rcdir" exec "$1" -i
+  fi
 fi
 exec "$1" -i`
 
@@ -148,10 +172,43 @@ func buildMotdShellCommand(shell string) *exec.Cmd {
 // windowsTerminalCommandLine is the command line passed to ConPTY.
 // PowerShell is used unchanged. cmd.exe is only used when PowerShell is absent,
 // and then file-name completion is turned on.
+func unixShellFamily(shell string) string {
+	switch strings.ToLower(shellBaseName(shell)) {
+	case "sh", "dash", "ash", "bash", "zsh", "ksh", "mksh":
+		return "posix"
+	case "fish":
+		return "fish"
+	case "csh", "tcsh":
+		return "csh"
+	case "pwsh":
+		return "powershell"
+	default:
+		return "unknown"
+	}
+}
+
+func windowsShellFamily(commandLine string) string {
+	lower := strings.ToLower(strings.TrimSpace(commandLine))
+	if strings.Contains(lower, "powershell") || strings.Contains(lower, "pwsh") {
+		return "powershell"
+	}
+	return "cmd"
+}
+
 func windowsTerminalCommandLine(lookup func(string) (string, error)) string {
 	shell, err := lookup("powershell.exe")
-	if err != nil || strings.TrimSpace(shell) == "" {
+	shell = strings.Trim(strings.TrimSpace(shell), `"`)
+	if err != nil || shell == "" {
+		if cmdPath, cmdErr := lookup("cmd.exe"); cmdErr == nil {
+			cmdPath = strings.Trim(strings.TrimSpace(cmdPath), `"`)
+			if cmdPath != "" {
+				return `"` + cmdPath + `" /f:on`
+			}
+		}
 		return "cmd.exe /f:on"
+	}
+	if strings.ContainsAny(shell, " \t") {
+		return `"` + shell + `"`
 	}
 	return shell
 }

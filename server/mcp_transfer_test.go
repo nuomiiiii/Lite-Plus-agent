@@ -1968,3 +1968,115 @@ func TestMCPTransferUploadAmbiguousCompleteThenForbidden(t *testing.T) {
 		t.Fatalf("attempts=%d outcome=%v err=%v", attempts.Load(), outcome, err)
 	}
 }
+
+func TestMCPTransferUploadReadOnlyTargetPreservesModeAndCleansTemp(t *testing.T) {
+	payload := []byte("updated-readonly-payload")
+	wantSHA := sha256Hex(payload)
+	const (
+		cancelTransferID = "tr_0000000000000000000000ac"
+		okTransferID     = "tr_0000000000000000000000ad"
+		ticket           = "mca_upload_readonly"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/chunks"):
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"state":"completed"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fail"):
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	setupMCPTransferTestEnv(t, srv)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "readonly.bin")
+	if err := os.WriteFile(target, []byte("original"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(target, 0o600) })
+
+	// 1) Cancel right before commit after reading chunks into temp file: no temp file leak.
+	oldHook := beforeUploadCommitHook
+	beforeUploadCommitHook = func(id string) {
+		if id == cancelTransferID {
+			cancelMCPOperation("op_ro_cancel")
+		}
+	}
+	t.Cleanup(func() {
+		beforeUploadCommitHook = oldHook
+		mcpRunMu.Lock()
+		delete(mcpCancelled, "op_ro_cancel")
+		mcpRunMu.Unlock()
+	})
+
+	cancelParams := v2.MCPTransferParams{
+		TaskID:         "op_ro_cancel",
+		TransferID:     cancelTransferID,
+		LeaseID:        "ls_ro_cancel",
+		OperationID:    "op_ro_cancel",
+		Direction:      "upload",
+		Path:           target,
+		Size:           int64(len(payload)),
+		Overwrite:      true,
+		ExpectedSHA256: wantSHA,
+		ChunkBytes:     4096,
+		AgentTicket:    ticket,
+		ExpiresAt:      time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano),
+	}
+	if run, ack := acceptMCPTransfer(cancelParams); !run || !ack {
+		t.Fatalf("accept cancel = (%v,%v)", run, ack)
+	}
+	executeMCPTransfer(cancelParams)
+	beforeUploadCommitHook = oldHook
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "readonly.bin" {
+		t.Fatalf("expected no leaked temp files after cancelled read-only upload, got %v", entries)
+	}
+
+	// 2) Normal overwrite succeeds, preserves read-only mode, and leaves zero temp/backup files.
+	okParams := v2.MCPTransferParams{
+		TaskID:         "op_ro_ok",
+		TransferID:     okTransferID,
+		LeaseID:        "ls_ro_ok",
+		OperationID:    "op_ro_ok",
+		Direction:      "upload",
+		Path:           target,
+		Size:           int64(len(payload)),
+		Overwrite:      true,
+		ExpectedSHA256: wantSHA,
+		ChunkBytes:     4096,
+		AgentTicket:    ticket,
+		ExpiresAt:      time.Now().UTC().Add(time.Minute).Format(time.RFC3339Nano),
+	}
+	if run, ack := acceptMCPTransfer(okParams); !run || !ack {
+		t.Fatalf("accept ok = (%v,%v)", run, ack)
+	}
+	executeMCPTransfer(okParams)
+
+	got, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("overwritten read-only target = %q, err=%v", got, err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm()&0o200 != 0 {
+		t.Fatalf("expected read-only mode preserved on target, mode=%o err=%v", info.Mode().Perm(), err)
+	}
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "readonly.bin" {
+		t.Fatalf("expected no leaked temp/backup files after read-only upload, got %v", entries)
+	}
+}

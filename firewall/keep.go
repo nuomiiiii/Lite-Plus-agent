@@ -14,31 +14,35 @@ func sshPortOf(intent v2.FirewallIntent) string {
 	return keepPort(detectedSSHPort())
 }
 
+func strictPortToken(raw string) (int, bool) {
+	if raw == "" || len(raw) > 5 || raw[0] == '0' {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(raw[i]-'0')
+	}
+	return n, n >= 1 && n <= 65535
+}
+
 func portSpecOK(raw string) bool {
-	raw = strings.TrimSpace(raw)
+	if raw != strings.TrimSpace(raw) {
+		return false
+	}
 	if allPorts(raw) {
 		return true
 	}
 	from, to, cut := strings.Cut(raw, "-")
 	if !cut {
-		return keepPort(raw) != ""
+		_, ok := strictPortToken(raw)
+		return ok
 	}
-	a := keepPort(from)
-	b := keepPort(to)
-	if a == "" || b == "" {
-		return false
-	}
-	ai, _ := strconv.Atoi(a)
-	bi, _ := strconv.Atoi(b)
-	return ai <= bi
-}
-
-func sourceOK(raw string) bool {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return true
-	}
-	return !strings.ContainsAny(raw, " \t\n\r;\"'`$|&{}()\\%")
+	ai, okA := strictPortToken(from)
+	bi, okB := strictPortToken(to)
+	return okA && okB && ai <= bi
 }
 
 func ruleIDOK(raw string) bool {
@@ -71,7 +75,7 @@ func ruleSafe(rule v2.FirewallRule) bool {
 	default:
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(rule.Action)) {
+	switch rule.Action {
 	case v2.FirewallActionAllow, v2.FirewallActionDeny, "":
 	default:
 		return false
@@ -81,7 +85,7 @@ func ruleSafe(rule v2.FirewallRule) bool {
 	default:
 		return false
 	}
-	return portSpecOK(rule.Port) && sourceOK(rule.Source)
+	return portSpecOK(rule.Port) && sourceFitsStack(rule.Source, rule.Stack)
 }
 
 func holeSafe(hole v2.FirewallHole) bool {
@@ -95,11 +99,11 @@ func holeSafe(hole v2.FirewallHole) bool {
 
 func keepPort(raw string) string {
 	raw = strings.TrimSpace(raw)
-	port, err := strconv.Atoi(raw)
-	if err != nil || port < 1 || port > 65535 {
+	n, ok := strictPortToken(raw)
+	if !ok {
 		return ""
 	}
-	return strconv.Itoa(port)
+	return strconv.Itoa(n)
 }
 
 func filterOmittedKeep(intent v2.FirewallIntent, rules []v2.FirewallRule) []v2.FirewallRule {

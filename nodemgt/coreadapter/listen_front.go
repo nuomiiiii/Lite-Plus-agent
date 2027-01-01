@@ -22,6 +22,13 @@ func listenNetwork(addr string) string {
 	return "tcp6"
 }
 
+func listenFrontSpec(addr string, dualStack bool) (net.Listener, error) {
+	if dualStack {
+		return net.Listen("tcp", addr)
+	}
+	return listenFront(addr)
+}
+
 func listenFront(addr string) (net.Listener, error) {
 	network := listenNetwork(addr)
 	if network != "tcp6" {

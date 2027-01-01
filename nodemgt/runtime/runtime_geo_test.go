@@ -16,7 +16,6 @@ import (
 	"github.com/nuomiiiii/lite-agent/nodemgt/certstore"
 	"github.com/nuomiiiii/lite-agent/nodemgt/coreadapter"
 	"github.com/nuomiiiii/lite-agent/nodemgt/geostore"
-	"github.com/nuomiiiii/lite-agent/nodemgt/quota"
 	"github.com/xtls/xray-core/common/geodata"
 	"google.golang.org/protobuf/proto"
 )
@@ -137,7 +136,6 @@ func TestGeoRefreshDoesNotBlockExpireAndPresence(t *testing.T) {
 			cores:  []coreadapter.Core{core},
 			users:  []coreadapter.UserSpec{{ID: "expiry-user", ExpiresAt: &due}},
 			denied: map[string]struct{}{},
-			quota:  quota.New(),
 			result: func(string, any) {},
 		}
 		ctx, cancel := context.WithCancel(context.Background())

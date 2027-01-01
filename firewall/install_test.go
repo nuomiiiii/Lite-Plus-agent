@@ -29,7 +29,10 @@ func TestNftablesInstallDoesNotEnableDistroService(t *testing.T) {
 		t.Fatal(err)
 	}
 	update := string(prot)
-	if !strings.Contains(update, "hadNft := lookPath(\"nft\")") || !strings.Contains(update, "!hadNft && !wasActive && !wasEnabled") {
+	combined := text + "\n" + update
+	if !strings.Contains(update, "runNftablesInstallLocked(") ||
+		!strings.Contains(combined, "hadNft := lookPath(\"nft\")") ||
+		!strings.Contains(combined, "!hadNft && !wasActive && !wasEnabled") {
 		t.Fatal("updating nftables on a host that already has nft must not disable nftables.service")
 	}
 }

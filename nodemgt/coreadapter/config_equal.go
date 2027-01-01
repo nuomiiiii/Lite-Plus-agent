@@ -52,6 +52,7 @@ func userAuthKey(u UserSpec) string {
 		u.ID, u.UUID, u.Username, u.Password, u.Flow,
 		strconv.FormatBool(u.Disabled), strconv.FormatBool(u.Expired),
 		strconv.FormatBool(quotaExhausted(u)),
+		strconv.FormatBool(u.InboundIDs == nil),
 		strings.Join(ids, ","),
 	}, "\x00")
 }

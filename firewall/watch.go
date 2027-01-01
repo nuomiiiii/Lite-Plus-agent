@@ -6,8 +6,8 @@ import (
 )
 
 const (
-	stackWatchEvery = time.Second
-	ownedWatchEvery = 3 * time.Second
+	stackWatchEvery = 5 * time.Second
+	ownedWatchEvery = 15 * time.Second
 )
 
 func WatchOwned() {
@@ -33,11 +33,7 @@ func ensureStacks() error {
 	opMu.Lock()
 	defer opMu.Unlock()
 	state := loadPersist()
-	staticIdle := state == nil || intentIdle(state.Intent)
-	if staticIdle {
-		return restoreProtectionIfNeeded()
-	}
-	if !stacksChangedSincePersist() {
+	if state == nil || intentIdle(state.Intent) || !stacksChangedSincePersist() {
 		return restoreProtectionIfNeeded()
 	}
 	log.Printf("firewall host stacks changed; restoring plus rules onto the new stack")

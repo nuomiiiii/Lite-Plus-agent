@@ -1,10 +1,12 @@
 package coreadapter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"testing"
 	"time"
 
@@ -329,56 +331,30 @@ func TestEnsureFallbackLoopbackSocksRequiresRandomAuth(t *testing.T) {
 		SettingsJSON: `{"address":"127.0.0.1","port":8443,"uuid":"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa","transport":"grpc"}`,
 	}}
 
-	for _, xray := range []bool{true, false} {
-		var obs, rules []map[string]any
-		if xray {
-			obs = []map[string]any{
-				{"protocol": "freedom", "tag": "direct"},
-				{"protocol": "vless", "tag": "grpc-exit"},
-			}
-			rules = []map[string]any{
-				{"type": "field", "inboundTag": []string{"reality"}, "outboundTag": "grpc-exit"},
-			}
-		} else {
-			obs = []map[string]any{
-				{"type": "direct", "tag": "direct"},
-				{"type": "vless", "tag": "grpc-exit"},
-			}
-			rules = []map[string]any{
-				{"inbound": []string{"reality"}, "outbound": "grpc-exit"},
-			}
-		}
-		_, _, extra, coreIn, err := attachPolicyExit(obs, rules, users, []string{"reality"}, xray, specs)
-		if err != nil {
-			t.Fatalf("xray=%v: %v", xray, err)
-		}
-		if len(coreIn) != 1 || len(extra) == 0 || len(extra[0].Egress) != 1 {
-			t.Fatalf("xray=%v unexpected fallback layout coreIn=%+v extra=%+v", xray, coreIn, extra)
-		}
-		hop := extra[0].Egress[0]
-		if len(hop.User) != 32 || len(hop.Pass) != 32 || hop.User == hop.Pass {
-			t.Fatalf("xray=%v expected 16-byte random hex user/pass, got user=%q pass=%q", xray, hop.User, hop.Pass)
-		}
-		if xray {
-			settings, _ := coreIn[0]["settings"].(map[string]any)
-			if settings["auth"] != "password" {
-				t.Fatalf("xray fallback auth = %v, want password", settings["auth"])
-			}
-			accounts, _ := settings["accounts"].([]map[string]string)
-			if len(accounts) != 1 || accounts[0]["user"] != hop.User || accounts[0]["pass"] != hop.Pass {
-				t.Fatalf("xray fallback accounts = %+v", accounts)
-			}
-		} else {
-			sbUsers, _ := coreIn[0]["users"].([]map[string]string)
-			if len(sbUsers) != 1 || sbUsers[0]["username"] != hop.User || sbUsers[0]["password"] != hop.Pass {
-				t.Fatalf("sing-box fallback users = %+v", sbUsers)
-			}
-		}
+	obs := []map[string]any{
+		{"type": "direct", "tag": "direct"},
+		{"type": "vless", "tag": "grpc-exit"},
+	}
+	rules := []map[string]any{
+		{"inbound": []string{"reality"}, "outbound": "grpc-exit"},
+	}
+	_, _, extra, coreIn, err := attachPolicyExit(obs, rules, users, []string{"reality"}, specs)
+	if err != nil {
+		t.Fatalf("sing-box attachPolicyExit: %v", err)
+	}
+	if len(coreIn) != 1 || len(extra) == 0 || len(extra[0].Egress) != 1 {
+		t.Fatalf("unexpected fallback layout coreIn=%+v extra=%+v", coreIn, extra)
+	}
+	hop := extra[0].Egress[0]
+	if len(hop.User) != 32 || len(hop.Pass) != 32 || hop.User == hop.Pass {
+		t.Fatalf("expected 16-byte random hex user/pass, got user=%q pass=%q", hop.User, hop.Pass)
+	}
+	sbUsers, _ := coreIn[0]["users"].([]map[string]string)
+	if len(sbUsers) != 1 || sbUsers[0]["username"] != hop.User || sbUsers[0]["password"] != hop.Pass {
+		t.Fatalf("sing-box fallback users = %+v", sbUsers)
 	}
 
-	// Verify live sing-box fallback rejects unauthenticated local SOCKS5 probe!
-	echo := startEcho(t)
-	defer echo.Close()
+	// Verify live sing-box Reality -> SS outbound routes natively with zero loopback SOCKS fallback exposure.
 	ssPort := freePort(t)
 	ss := NewSingBox()
 	defer ss.Stop()
@@ -421,10 +397,13 @@ func TestEnsureFallbackLoopbackSocksRequiresRandomAuth(t *testing.T) {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	// Authenticated policy exit hop succeeds:
-	pAddr := policyFrontAddr(t, core)
-	if !policyTCPEchoOK(pAddr, vlessAlice, "pw", echo.Addr().String(), []byte("ok")) {
-		t.Fatal("authenticated policy exit through loopback core SOCKS failed")
+	// Reality -> SS outbound now routes natively in-core with zero loopback SOCKS fallback exposure.
+	sb := core.(*singBoxCore)
+	sb.mu.Lock()
+	frontCount := len(sb.fronts)
+	sb.mu.Unlock()
+	if frontCount != 0 {
+		t.Fatalf("expected 0 loopback policy fronts for native reality->ss route, got %d", frontCount)
 	}
 }
 
@@ -917,5 +896,106 @@ func TestSingBoxCoreOwnedInboundRemovesDeletedAndDisabledUsersAndBlocksUnknownID
 	}
 	if !tryEcho(cli2, "u2-after-u1-disable") {
 		t.Fatal("active user u2 failed to connect after u1 was disabled")
+	}
+}
+
+func TestAuditV2DiscardUsageByLoginAndHTTPHeaderMeter(t *testing.T) {
+	// 1. discardUser must clear uncaptured usage when p.captured == nil so
+	//    reset users are immediately unblocked and pre-reset bytes do not bill.
+	pe := newPolicyEngine()
+	u := UserSpec{ID: "u1", UUID: "alice", Username: "alice", Password: "pw", QuotaBytes: 1000, UsedBytes: 0}
+	pe.sync([]UserSpec{u}, nil)
+	got, exhausted, ok := pe.takeBytesEx("u1", 1000, nil)
+	if !ok || got != 1000 || !exhausted {
+		t.Fatalf("expected quota exhaustion on 1000B: got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	}
+	pe.discardUser("u1")
+	if snaps := pe.snapshots(); len(snaps) != 0 {
+		t.Fatalf("expected 0 snapshots after discardUser, got %+v", snaps)
+	}
+	pe.sync([]UserSpec{u}, nil)
+	if _, _, ok := pe.takeBytesEx("u1", 500, nil); !ok {
+		t.Fatal("u1 remained blocked after discardUser + reset sync")
+	}
+
+	// 2. Cross-inbound static account with same login name must not overwrite
+	//    panel user in p.byLogin, AND inbound-scoped stat resolution must map
+	//    each inbound to its own granted identity.
+	inA := InboundSpec{ID: "in-a", Core: "sing-box", Protocol: "http"}
+	inB := InboundSpec{ID: "in-b", Core: "sing-box", Protocol: "http", SettingsJSON: `{"accounts":[{"user":"alice","pass":"static-pw"}]}`}
+	panelU := UserSpec{ID: "panel-u1", Username: "alice", Password: "pw", QuotaBytes: 1000, InboundIDs: []string{"in-a"}}
+	merged := mergeInboundAccountUsers([]UserSpec{panelU}, []InboundSpec{inA, inB})
+	pe2 := newPolicyEngine()
+	pe2.sync(merged, nil)
+	pe2.setInboundTags(map[string]string{"tag-a": "in-a", "tag-b": "in-b"})
+	if gotID := pe2.mapStatName("alice"); gotID != "panel-u1" {
+		t.Fatalf("cross-inbound static account overwrote p.byLogin: got %q want panel-u1", gotID)
+	}
+	if gotA := pe2.mapStatNameForInbound("tag-a", "alice"); gotA != "panel-u1" {
+		t.Fatalf("mapStatNameForInbound(tag-a, alice) = %q, want panel-u1", gotA)
+	}
+	if gotB := pe2.mapStatNameForInbound("tag-b", "alice"); gotB != "http-acct:in-b:alice" {
+		t.Fatalf("mapStatNameForInbound(tag-b, alice) = %q, want http-acct:in-b:alice", gotB)
+	}
+	if spec, ok := pe2.lookupForInbound("in-b", "alice", "static-pw"); !ok || spec.ID == "panel-u1" {
+		t.Fatalf("lookupForInbound on in-b failed for static account: ok=%v spec=%+v", ok, spec)
+	}
+
+	// 3. policyMeterWriter charges plain HTTP request headers against quota.
+	pe3 := newPolicyEngine()
+	pe3.sync([]UserSpec{{ID: "h1", Username: "h1", Password: "pw", QuotaBytes: 100}}, nil)
+	var sink bytes.Buffer
+	mw := &policyMeterWriter{w: &sink, userID: "h1", policy: pe3}
+	bigHeader := bytes.Repeat([]byte("X-Pad: aaaaaaaaaa\r\n"), 20)
+	if _, err := mw.Write(bigHeader); err == nil {
+		t.Fatal("expected policyMeterWriter to reject plain HTTP header exceeding 100B quota")
+	}
+	if sink.Len() > 100 {
+		t.Fatalf("policyMeterWriter forwarded %d bytes past 100B quota", sink.Len())
+	}
+
+	// 4. sing-box v1.14.13 DialParallelNetwork with nil DestinationAddresses
+	//    must still resolve domain via resolveSafeAddrs and block internal loopback ports.
+	secretPort := freePort(t)
+	secretLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", secretPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secretLn.Close()
+	go func() {
+		for {
+			c, err := secretLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("SECRET"))
+			_ = c.Close()
+		}
+	}()
+	registerInternalLoopbackPort(secretPort)
+	defer unregisterInternalLoopbackPort(secretPort)
+
+	sbPort := freePort(t)
+	sb := newSingBoxCore()
+	defer sb.Stop()
+	if err := sb.ApplyUsers([]UserSpec{{ID: "dns-u1", UUID: "dnsu1", Password: "pw"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.Start(context.Background(), []InboundSpec{{
+		ID: "sb-dns-in", Core: "sing-box", Listen: "127.0.0.1", Port: sbPort, Protocol: "socks",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	sbAddr := fmt.Sprintf("127.0.0.1:%d", sbPort)
+	waitProxy(t, sbAddr)
+	if c, err := socksTry(sbAddr, "dnsu1", "pw", fmt.Sprintf("localhost:%d", secretPort)); err == nil {
+		buf := make([]byte, 16)
+		_ = c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		n, _ := c.Read(buf)
+		_ = c.Close()
+		if n > 0 {
+			t.Fatalf("sing-box v1.14.13 DialParallelNetwork bypassed internal loopback DNS block and read %q", string(buf[:n]))
+		}
+		t.Fatal("sing-box v1.14.13 DialParallelNetwork allowed TCP connect to localhost:<internalPort>")
 	}
 }

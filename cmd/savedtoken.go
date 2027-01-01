@@ -1,20 +1,23 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/nuomiiiii/lite-agent/relocate"
 )
 
-const autoDiscoveryRetiredMessage = "auto-discovery registration is no longer available; open the original node in Lite and copy a normal -e -t install command"
+const (
+	autoDiscoveryRetiredMessage = "auto-discovery registration is no longer available; open the original node in Lite-Plus and copy a normal -e -t install command"
+	plusContainerMarkerPath     = "/.lite-plus-agent-container"
+	legacyContainerMarkerPath   = "/.lite-agent-container"
+)
 
 type savedAgentIdentity struct {
-	UUID  string
-	Token string
+	UUID  string `json:"uuid"`
+	Token string `json:"token"`
 }
 
 type savedAgentTokenResult struct {
@@ -22,11 +25,38 @@ type savedAgentTokenResult struct {
 	UUID          string
 }
 
+func looksLikeContainer() bool {
+	if _, err := os.Stat(plusContainerMarkerPath); err == nil {
+		return true
+	}
+	_, err := os.Stat(legacyContainerMarkerPath)
+	return err == nil
+}
+
+func parseSavedAgentIdentity(data []byte) (savedAgentIdentity, error) {
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return savedAgentIdentity{}, fmt.Errorf("saved node identity is empty")
+	}
+	var identity savedAgentIdentity
+	if err := json.Unmarshal(data, &identity); err != nil {
+		return savedAgentIdentity{}, fmt.Errorf("saved node identity is not valid JSON")
+	}
+	identity.UUID = strings.TrimSpace(identity.UUID)
+	identity.Token = strings.TrimSpace(identity.Token)
+	if identity.UUID == "" || identity.Token == "" {
+		return savedAgentIdentity{}, fmt.Errorf("saved node identity is missing uuid or token")
+	}
+	return identity, nil
+}
+
 func getSavedAgentTokenFilePath() string {
 	execPath, err := os.Executable()
 	if err != nil {
 		log.Println("Failed to get executable path:", err)
 		return "auto-discovery.json"
+	}
+	if resolved, err := filepath.EvalSymlinks(execPath); err == nil {
+		execPath = resolved
 	}
 	return filepath.Join(filepath.Dir(execPath), "auto-discovery.json")
 }
@@ -39,11 +69,11 @@ func loadSavedAgentToken(path string) (*savedAgentIdentity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read saved node token")
 	}
-	identity, err := relocate.ParseSavedAgentIdentity(data)
+	identity, err := parseSavedAgentIdentity(data)
 	if err != nil {
 		return nil, err
 	}
-	return &savedAgentIdentity{UUID: identity.UUID, Token: identity.Token}, nil
+	return &identity, nil
 }
 
 func hasExplicitAgentToken() bool {
@@ -82,7 +112,7 @@ func applySavedAgentTokenFrom(path string) (savedAgentTokenResult, error) {
 	}
 	flags.Token = config.Token
 	log.Printf("using historical node identity for UUID: %s", config.UUID)
-	if relocate.LooksLikeContainer() {
+	if looksLikeContainer() {
 		log.Println("historical container keeps using auto-discovery.json; recreate with -e -t to match a normal install")
 	}
 	return savedAgentTokenResult{UsedSavedFile: true, UUID: config.UUID}, nil

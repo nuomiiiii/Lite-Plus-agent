@@ -1,8 +1,6 @@
 name: Follow Lite-agent
 
 on:
-  schedule:
-    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       lite_agent_tag:
@@ -26,6 +24,7 @@ jobs:
     outputs:
       plus_tag: ${{ steps.result.outputs.plus_tag }}
       skipped: ${{ steps.result.outputs.skipped }}
+      release_triggered: ${{ steps.result.outputs.release_triggered }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -50,6 +49,7 @@ jobs:
         id: result
         env:
           GH_TOKEN: ${{ secrets.PLUS_FOLLOW_TOKEN || github.token }}
+          PLUS_FOLLOW_TOKEN_SET: ${{ secrets.PLUS_FOLLOW_TOKEN != '' && '1' || '' }}
           REQUESTED_TAG: ${{ inputs.lite_agent_tag }}
         run: |
           set -euo pipefail
@@ -161,6 +161,11 @@ jobs:
 
           echo "skipped=false" >> "$GITHUB_OUTPUT"
           echo "plus_tag=$NEW_PLUS" >> "$GITHUB_OUTPUT"
+          if [ -n "${PLUS_FOLLOW_TOKEN_SET:-}" ]; then
+            echo "release_triggered=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_triggered=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Dispatch Docker image
         env:
@@ -170,9 +175,10 @@ jobs:
 
   build-binaries:
     needs: follow
-    if: ${{ needs.follow.outputs.skipped != 'true' && needs.follow.outputs.plus_tag != '' }}
+    if: ${{ needs.follow.outputs.skipped != 'true' && needs.follow.outputs.plus_tag != '' && needs.follow.outputs.release_triggered != 'true' }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         exclude:
           - goos: windows
@@ -205,19 +211,57 @@ jobs:
           test "$(go env GOVERSION)" = "go1.26.10"
           echo "GOTOOLCHAIN=local" >> "$GITHUB_ENV"
 
-      - name: Build and upload
+      - name: Build binary
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: 0
           VERSION: ${{ needs.follow.outputs.plus_tag }}
-          GH_TOKEN: ${{ secrets.PLUS_FOLLOW_TOKEN || github.token }}
         run: |
+          set -euo pipefail
           INTERNAL_VERSION="${VERSION}+${GITHUB_SHA::7}"
           BINARY_NAME=Lite-Plus-agent-${{ matrix.goos }}-${{ matrix.goarch }}
           if [ "${{ matrix.goos }}" = "windows" ]; then
             BINARY_NAME=${BINARY_NAME}.exe
           fi
           go build -tags with_quic,with_utls -trimpath -ldflags="-s -w -X github.com/nuomiiiii/lite-agent/update.CurrentVersion=${INTERNAL_VERSION} -X github.com/nuomiiiii/lite-agent/update.Repo=${{ github.repository }}" -o "$BINARY_NAME"
+          echo "BINARY_NAME=${BINARY_NAME}" >> "$GITHUB_ENV"
+        shell: bash
+
+      - name: Upload binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lite-Plus-agent-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ${{ env.BINARY_NAME }}
+          if-no-files-found: error
+
+      - name: Upload binary to release
+        env:
+          VERSION: ${{ needs.follow.outputs.plus_tag }}
+          GH_TOKEN: ${{ secrets.PLUS_FOLLOW_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
           gh release upload "$VERSION" "$BINARY_NAME" --repo "${{ github.repository }}" --clobber
+        shell: bash
+
+  publish-checksums:
+    needs: [follow, build-binaries]
+    if: ${{ needs.follow.outputs.skipped != 'true' && needs.follow.outputs.plus_tag != '' && needs.follow.outputs.release_triggered != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate and upload SHA256SUMS
+        env:
+          VERSION: ${{ needs.follow.outputs.plus_tag }}
+          GH_TOKEN: ${{ secrets.PLUS_FOLLOW_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          (cd artifacts && LC_ALL=C sha256sum Lite-Plus-agent-* | LC_ALL=C sort -k2 > SHA256SUMS)
+          cat artifacts/SHA256SUMS
+          gh release upload "$VERSION" artifacts/SHA256SUMS --repo "${{ github.repository }}" --clobber
         shell: bash

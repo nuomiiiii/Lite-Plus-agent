@@ -67,7 +67,12 @@ func (s *Set) Remove(id string) {
 		return
 	}
 	delete(s.byID, id)
-	delete(s.byU[sess.UserID], id)
+	if byUser := s.byU[sess.UserID]; byUser != nil {
+		delete(byUser, id)
+		if len(byUser) == 0 {
+			delete(s.byU, sess.UserID)
+		}
+	}
 }
 
 func (s *Set) OnlineCounts() map[string]int {

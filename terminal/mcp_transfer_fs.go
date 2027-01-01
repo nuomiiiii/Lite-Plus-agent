@@ -4,11 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // MaxMCPTransferFileSize matches the per-file size cap enforced by Lite's HTTP
@@ -71,6 +73,7 @@ type StagedMCPTransferUpload struct {
 	key        string
 	backupPath string
 	existed    bool
+	stagedInfo os.FileInfo
 	done       bool
 }
 
@@ -109,7 +112,7 @@ func (s *StagedMCPTransferUpload) Commit() error {
 	if s.backupPath == "" {
 		return nil
 	}
-	if err := os.Remove(s.backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeFileAllowReadOnly(s.backupPath); err != nil {
 		return err
 	}
 	return nil
@@ -124,7 +127,13 @@ func (s *StagedMCPTransferUpload) Rollback() error {
 	}
 	defer s.Preserve()
 	if !s.existed {
-		if err := os.Remove(s.target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if s.stagedInfo != nil {
+			if curInfo, statErr := os.Lstat(s.target); statErr == nil && !os.SameFile(s.stagedInfo, curInfo) {
+				// Another process replaced target after we staged it; do not delete their file.
+				return nil
+			}
+		}
+		if err := removeFileAllowReadOnly(s.target); err != nil {
 			return &UploadRollbackError{
 				Target:      s.target,
 				BackupPath:  s.backupPath,
@@ -137,6 +146,15 @@ func (s *StagedMCPTransferUpload) Rollback() error {
 		return &UploadRollbackError{
 			Target:      s.target,
 			RollbackErr: errors.New("missing backup file"),
+		}
+	}
+	if s.stagedInfo != nil {
+		if curInfo, statErr := os.Lstat(s.target); statErr == nil && !os.SameFile(s.stagedInfo, curInfo) {
+			return &UploadRollbackError{
+				Target:      s.target,
+				BackupPath:  s.backupPath,
+				RollbackErr: errors.New("destination was modified by another process after staging"),
+			}
 		}
 	}
 	if runtime.GOOS != "windows" {
@@ -180,7 +198,7 @@ func (s *StagedMCPTransferUpload) Rollback() error {
 		}
 	}
 	if movedTarget {
-		_ = os.Remove(discardPath)
+		_ = removeFileAllowReadOnly(discardPath)
 	}
 	return nil
 }
@@ -263,15 +281,25 @@ func ValidateMCPTransferUploadTarget(target string, overwrite bool) (fs.FileMode
 	return info.Mode().Perm(), true, nil
 }
 
+func canonicalStageTargetKey(target string) string {
+	clean := filepath.Clean(target)
+	dir := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil && resolvedDir != "" {
+		clean = filepath.Join(resolvedDir, base)
+	}
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		clean = strings.ToLower(clean)
+	}
+	return clean
+}
+
 // StageMCPTransferUploadFile re-validates target and places tempPath at target
 // while keeping a same-directory backup of any replaced file until Commit or
 // Rollback is called. If moving tempPath into place fails and restoring the
 // backup also fails, *UploadRollbackError is returned with Target and BackupPath.
 func StageMCPTransferUploadFile(tempPath, target string, overwrite bool) (staged *StagedMCPTransferUpload, err error) {
-	key := filepath.Clean(target)
-	if runtime.GOOS == "windows" {
-		key = strings.ToLower(key)
-	}
+	key := canonicalStageTargetKey(target)
 	if _, busy := stagedUploadTargets.LoadOrStore(key, struct{}{}); busy {
 		return nil, errors.New("another upload is committing to this destination")
 	}
@@ -293,14 +321,33 @@ func StageMCPTransferUploadFile(tempPath, target string, overwrite bool) (staged
 			if err := linkOrRenameNewFile(tempPath, target); err != nil {
 				return nil, err
 			}
-		} else {
-			if err := stageUploadRenameFn(tempPath, target); err != nil {
-				return nil, err
+			stagedInfo, _ := os.Lstat(target)
+			return &StagedMCPTransferUpload{target: target, key: key, stagedInfo: stagedInfo}, nil
+		}
+		// Prefer non-clobbering link first even when overwrite=true so a file
+		// created concurrently after Lstat is backed up rather than silently
+		// overwritten without rollback protection.
+		if linkErr := linkAndUnlinkTemp(tempPath, target); linkErr == nil {
+			stagedInfo, _ := os.Lstat(target)
+			return &StagedMCPTransferUpload{target: target, key: key, stagedInfo: stagedInfo}, nil
+		} else if !errors.Is(linkErr, os.ErrExist) {
+			// On filesystems without hard links (e.g. FAT/9p), re-check whether
+			// target appeared concurrently before falling back to rename.
+			if _, reStatErr := os.Lstat(target); errors.Is(reStatErr, os.ErrNotExist) {
+				if err := stageUploadRenameFn(tempPath, target); err != nil {
+					return nil, err
+				}
+				stagedInfo, _ := os.Lstat(target)
+				return &StagedMCPTransferUpload{target: target, key: key, stagedInfo: stagedInfo}, nil
+			} else if reStatErr != nil {
+				return nil, reStatErr
 			}
 		}
-		return &StagedMCPTransferUpload{target: target, key: key}, nil
-	}
-	if statErr != nil {
+		// Target appeared concurrently: re-validate and proceed with backup-based overwrite.
+		if err := validateUploadTarget(target, true); err != nil {
+			return nil, err
+		}
+	} else if statErr != nil {
 		return nil, statErr
 	}
 	if !overwrite {
@@ -311,10 +358,25 @@ func StageMCPTransferUploadFile(tempPath, target string, overwrite bool) (staged
 		return nil, err
 	}
 	backupPath := filepath.Join(filepath.Dir(target), ".lite-mcp-backup-"+backupID)
-	if err := stageUploadRenameFn(target, backupPath); err != nil {
-		return nil, err
+	// On Unix, prefer linking target -> backupPath followed by atomic rename(tempPath, target)
+	// so target never transiently disappears (no ENOENT window). Fall back to two-step rename
+	// on Windows or filesystems that reject hard links.
+	linkedBackup := false
+	if runtime.GOOS != "windows" {
+		if linkErr := os.Link(target, backupPath); linkErr == nil {
+			linkedBackup = true
+		}
+	}
+	if !linkedBackup {
+		if err := stageUploadRenameFn(target, backupPath); err != nil {
+			return nil, err
+		}
 	}
 	if err := stageUploadRenameFn(tempPath, target); err != nil {
+		if linkedBackup {
+			_ = os.Remove(backupPath)
+			return nil, err
+		}
 		if restoreErr := stageUploadRenameFn(backupPath, target); restoreErr != nil {
 			return nil, &UploadRollbackError{
 				Target:      target,
@@ -325,17 +387,49 @@ func StageMCPTransferUploadFile(tempPath, target string, overwrite bool) (staged
 		}
 		return nil, err
 	}
+	stagedInfo, _ := os.Lstat(target)
 	return &StagedMCPTransferUpload{
 		target:     target,
 		key:        key,
 		backupPath: backupPath,
 		existed:    true,
+		stagedInfo: stagedInfo,
 	}, nil
 }
 
+func linkAndUnlinkTemp(tempPath, target string) error {
+	var restorePerm fs.FileMode
+	if runtime.GOOS == "windows" {
+		if info, err := os.Lstat(tempPath); err == nil && info.Mode().Perm()&0o200 == 0 {
+			restorePerm = info.Mode().Perm()
+			_ = os.Chmod(tempPath, 0o600)
+		}
+	}
+	if err := os.Link(tempPath, target); err != nil {
+		if restorePerm != 0 {
+			_ = os.Chmod(tempPath, restorePerm)
+		}
+		return err
+	}
+	var unlinkErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		unlinkErr = removeFileAllowReadOnly(tempPath)
+		if unlinkErr == nil {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
+	}
+	if unlinkErr != nil {
+		log.Printf("terminal: failed to unlink temp upload file %q after linking to %q: %v", tempPath, target, unlinkErr)
+	}
+	if restorePerm != 0 {
+		_ = os.Chmod(target, restorePerm)
+	}
+	return nil
+}
+
 func linkOrRenameNewFile(tempPath, target string) error {
-	if err := os.Link(tempPath, target); err == nil {
-		_ = os.Remove(tempPath)
+	if err := linkAndUnlinkTemp(tempPath, target); err == nil {
 		return nil
 	} else if errors.Is(err, os.ErrExist) {
 		return errors.New("destination already exists")
@@ -367,7 +461,7 @@ func OpenMCPTransferDownloadFile(rawPath string) (*MCPTransferDownloadFile, erro
 	if linfo.Size() < 0 || linfo.Size() > MaxMCPTransferFileSize {
 		return nil, fmt.Errorf("file exceeds the %d byte transfer limit", MaxMCPTransferFileSize)
 	}
-	file, err := os.Open(cleaned)
+	file, err := openRegularFileNoFollow(cleaned)
 	if err != nil {
 		return nil, err
 	}

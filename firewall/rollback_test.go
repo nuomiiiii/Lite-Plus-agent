@@ -366,8 +366,8 @@ func TestRollbackClearsOwnedRules(t *testing.T) {
 		ufwFn = ufwFn[:end]
 	}
 	clearUfw := strings.Index(ufwFn, "clearUfwPlusRules()")
-	addUfw := strings.Index(ufwFn, `runCmd(cmdTimeout, "ufw"`)
-	if clearUfw < 0 || addUfw < 0 || clearUfw > addUfw {
+	addUfw := strings.Index(ufwFn, "applyUFWFamily(")
+	if clearUfw < 0 || addUfw < 0 || clearUfw > addUfw || !strings.Contains(textLinux, "func applyUFWFamily(") {
 		t.Fatal("ufw apply must delete plus-owned rules before adding replacements")
 	}
 	applyFn = textLinux[strings.Index(textLinux, "func (b linuxBackend) apply("):]
@@ -380,14 +380,24 @@ func TestRollbackClearsOwnedRules(t *testing.T) {
 	if !strings.Contains(applyFn, "applyFirewalld(") || strings.Index(applyFn, "applyFirewalld(") > strings.LastIndex(applyFn, "attachPlusToForeignInet(") {
 		t.Fatal("firewalld apply must also attach plus allows into a leftover inet filter")
 	}
-	fwFn := textLinux[strings.Index(textLinux, "func applyFirewalld("):]
+	fwFn := textLinux[strings.Index(textLinux, "func applyFirewalldScope("):]
 	if end := strings.Index(fwFn, "\nfunc "); end > 0 {
 		fwFn = fwFn[:end]
 	}
-	removeFD := strings.Index(fwFn, `removeFirewalldChain("ipv4")`)
+	removeFD := strings.Index(fwFn, `removeFirewalldChain("ipv4", permanent)`)
 	addFD := strings.Index(fwFn, `"--add-chain"`)
 	if removeFD < 0 || addFD < 0 || removeFD > addFD {
 		t.Fatal("firewalld apply must remove the plus chain before adding rules")
+	}
+	if !strings.Contains(textLinux, `"--remove-rules", family, "filter", iptablesChain`) {
+		t.Fatal("firewalld removeFirewalldChain must flush rules before removing chain")
+	}
+	applyFWRaw := textLinux[strings.Index(textLinux, "func applyFirewalld("):]
+	if end := strings.Index(applyFWRaw, "\nfunc "); end > 0 {
+		applyFWRaw = applyFWRaw[:end]
+	}
+	if !strings.Contains(applyFWRaw, "applyFirewalldScope(intent, holes, false)") {
+		t.Fatal("applyFirewalld must apply runtime-only rules before watchdogOK")
 	}
 	bootLinux, err := os.ReadFile("boot_linux.go")
 	if err != nil {
@@ -446,8 +456,27 @@ func TestRollbackClearsOwnedRules(t *testing.T) {
 	if !strings.Contains(textLinux, "deleteFirewalldPermanent") || !strings.Contains(textLinux, "addFirewalldPermanent") {
 		t.Fatal("firewalld adopt must undo permanent deletes if they fail")
 	}
-	if !strings.Contains(textLinux, "func firewalldDirect(") || !strings.Contains(textLinux, "firewalldDirect(true,") {
-		t.Fatal("firewalld apply must also write permanent direct rules so reboot keeps all plus ports")
+	if !strings.Contains(textLinux, "func firewalldDirect(") || !strings.Contains(textLinux, "applyFirewalldScope(intent, holes, true)") {
+		t.Fatal("firewalld commitApplied must write permanent direct rules so reboot keeps all plus ports")
+	}
+	engineApply := text[strings.Index(text, "func Apply("):]
+	if end := strings.Index(engineApply, "\nfunc "); end > 0 {
+		engineApply = engineApply[:end]
+	}
+	wdAt := strings.Index(engineApply, "watchdogOK()")
+	commitAt := strings.Index(engineApply, "commitApplied(intent, holes)")
+	if wdAt < 0 || commitAt < 0 || wdAt > commitAt {
+		t.Fatal("engine Apply must commit permanent firewalld rules only after watchdogOK succeeds")
+	}
+	if !strings.Contains(engineApply, "restoreCommit(commitSnap, commitExisted)") {
+		t.Fatal("engine Apply must restore firewalld direct.xml if commitApplied or persistApplied fails")
+	}
+	resetFn := textLinux[strings.Index(textLinux, "func (b linuxBackend) resetOwned()"):]
+	if end := strings.Index(resetFn, "\nfunc "); end > 0 {
+		resetFn = resetFn[:end]
+	}
+	if !strings.Contains(resetFn, "detachPlusFromForeignInet()") {
+		t.Fatal("resetOwned must detach plus jumps from foreign inet tables on first-apply rollback")
 	}
 	if !strings.Contains(textLinux, "firewalldDump()") || !strings.Contains(textLinux, `--permanent", "--list-services"`) {
 		t.Fatal("firewalld adopt dump must snapshot permanent services and ports")

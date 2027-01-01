@@ -3,7 +3,10 @@
 package firewall
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -148,18 +151,6 @@ func (b linuxBackend) snapshot() v2.FirewallResultParams {
 	return result
 }
 
-func defaultDenyBlocked(backend string, outer []string) bool {
-	if backend == v2.FirewallBackendUFW || backend == v2.FirewallBackendFirewalld {
-		return false
-	}
-	for _, name := range outer {
-		if name == v2.FirewallBackendUFW || name == v2.FirewallBackendFirewalld {
-			return true
-		}
-	}
-	return false
-}
-
 func outerManagers(backend string) []string {
 	var out []string
 	if backend != v2.FirewallBackendUFW && ufwActive() {
@@ -182,11 +173,8 @@ func clearOtherBackend(kind string) {
 		deleteInetPlusTable()
 	}
 	if kind != v2.FirewallBackendIptables && kind != v2.FirewallBackendFirewalld {
-		for _, bin := range []string{"iptables", "ip6tables"} {
-			_, _ = runCmd(cmdTimeout, bin, "-D", "INPUT", "-j", iptablesChain)
-			_, _ = runCmd(cmdTimeout, bin, "-F", iptablesChain)
-			_, _ = runCmd(cmdTimeout, bin, "-X", iptablesChain)
-		}
+		removeIptablesChain("iptables")
+		removeIptablesChain("ip6tables")
 	}
 }
 
@@ -274,16 +262,78 @@ func (b linuxBackend) apply(intent v2.FirewallIntent, holes []v2.FirewallHole) e
 	}
 }
 
+const firewalldDirectXML = "/etc/firewalld/direct.xml"
+
+func (b linuxBackend) snapshotCommit() ([]byte, bool) {
+	if b.kind != v2.FirewallBackendFirewalld {
+		return nil, false
+	}
+	raw, err := os.ReadFile(firewalldDirectXML)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func (b linuxBackend) commitApplied(intent v2.FirewallIntent, holes []v2.FirewallHole) error {
+	if b.kind != v2.FirewallBackendFirewalld {
+		return nil
+	}
+	return applyFirewalldScope(intent, holes, true)
+}
+
+func (b linuxBackend) restoreCommit(raw []byte, existed bool) {
+	if b.kind != v2.FirewallBackendFirewalld {
+		return
+	}
+	if !existed {
+		_ = os.Remove(firewalldDirectXML)
+		return
+	}
+	dir := filepath.Dir(firewalldDirectXML)
+	_ = os.MkdirAll(dir, 0o755)
+	tmp, err := os.CreateTemp(dir, ".direct.xml-*")
+	if err != nil {
+		_ = os.WriteFile(firewalldDirectXML, raw, 0o644)
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	_ = tmp.Chmod(0o644)
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, firewalldDirectXML); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
 func (b linuxBackend) adopt(keys []string) error {
 	wanted := map[string]struct{}{}
 	for _, key := range keys {
 		wanted[key] = struct{}{}
 	}
-	var removed []v2.FirewallHostRule
+	var matched []v2.FirewallHostRule
 	for _, rule := range scanLinux(b.kind) {
 		if _, ok := wanted[rule.Key]; !ok || !rule.Adoptable {
 			continue
 		}
+		matched = append(matched, rule)
+	}
+	if b.kind == v2.FirewallBackendUFW && len(matched) > 1 {
+		// UFW renumbers rules after every deletion, so multi-rule adopt must
+		// delete from highest index to lowest to avoid shifting later indices.
+		sort.Slice(matched, func(i, j int) bool {
+			return ufwRuleIndex(matched[i].Comment) > ufwRuleIndex(matched[j].Comment)
+		})
+	}
+	var removed []v2.FirewallHostRule
+	for _, rule := range matched {
 		if err := deleteHostRule(b.kind, rule); err != nil {
 			return err
 		}
@@ -342,12 +392,18 @@ func (b linuxBackend) dumpHost() ([]byte, error) {
 }
 
 func (b linuxBackend) resetOwned() error {
+	detachPlusFromForeignInet()
 	switch b.kind {
 	case v2.FirewallBackendNFT:
 		_, _ = runCmd(cmdTimeout, "nft", "delete", "table", "inet", nftTable)
+	case v2.FirewallBackendIptables:
+		removeIptablesChain("iptables")
+		removeIptablesChain("ip6tables")
 	case v2.FirewallBackendUFW:
 		clearUfwPlusRules()
 	case v2.FirewallBackendFirewalld:
+		removeFirewalldChain("ipv4", true)
+		removeFirewalldChain("ipv6", true)
 		_, _ = runCmd(cmdTimeout, "firewall-cmd", "--reload")
 	}
 	return nil
@@ -466,7 +522,9 @@ func ufwRestore(raw []byte) error {
 }
 
 func restoreUfwIncomingPolicy(policy string) error {
-	if policy == "" {
+	switch policy {
+	case "deny", "reject", "allow":
+	default:
 		return nil
 	}
 	_, err := runCmd(cmdTimeout, "ufw", "default", policy, "incoming")
@@ -474,22 +532,25 @@ func restoreUfwIncomingPolicy(policy string) error {
 }
 
 func ufwIncomingPolicy() string {
-	out, _ := runCmd(cmdTimeout, "ufw", "status", "verbose")
+	out, err := runCmd(cmdTimeout, "ufw", "status", "verbose")
+	if err != nil {
+		return ""
+	}
 	lower := strings.ToLower(out)
 	idx := strings.Index(lower, "(incoming)")
 	if idx < 0 {
-		return "allow"
+		return ""
 	}
 	head := strings.TrimSpace(lower[:idx])
 	fields := strings.Fields(head)
 	if len(fields) == 0 {
-		return "allow"
+		return ""
 	}
 	switch fields[len(fields)-1] {
 	case "deny", "reject", "allow":
 		return fields[len(fields)-1]
 	default:
-		return "allow"
+		return ""
 	}
 }
 
@@ -595,7 +656,7 @@ func deleteHostRule(kind string, rule v2.FirewallHostRule) error {
 			_, err := runCmd(cmdTimeout, "firewall-cmd", "--remove-port="+spec)
 			return err
 		}
-		args := strings.Fields(strings.TrimPrefix(rule.Raw, "-A "))
+		args := splitShellArgs(strings.TrimPrefix(rule.Raw, "-A "))
 		if len(args) == 0 {
 			return nil
 		}
@@ -857,21 +918,21 @@ func nftRule(rule v2.FirewallRule) string {
 }
 
 func plusRuleMark(rule v2.FirewallRule) string {
-	id := strings.TrimSpace(rule.ID)
-	if id == "" {
-		id = strings.TrimSpace(rule.Comment)
+	for _, candidate := range []string{
+		strings.TrimSpace(rule.ID),
+		strings.TrimSpace(rule.Comment),
+		strings.TrimSpace(rule.Protocol + "-" + rule.Port),
+	} {
+		id := safeNftCommentMark(candidate)
+		if id == "" {
+			continue
+		}
+		if len(id) > 64 {
+			id = id[:64]
+		}
+		return plusComment(id)
 	}
-	if id == "" {
-		id = strings.TrimSpace(rule.Protocol + "-" + rule.Port)
-	}
-	if id == "" {
-		return ""
-	}
-	return plusComment(id)
-}
-
-func nftHole(hole v2.FirewallHole) string {
-	return nftRule(v2.FirewallRule{Action: v2.FirewallActionAllow, Protocol: hole.Protocol, Port: hole.Port, Stack: hole.Stack})
+	return ""
 }
 
 func applyIptables(intent v2.FirewallIntent, holes []v2.FirewallHole) error {
@@ -887,11 +948,22 @@ func applyIptables(intent v2.FirewallIntent, holes []v2.FirewallHole) error {
 	return nil
 }
 
+func removeIptablesChain(bin string) {
+	if !lookPath(bin) {
+		return
+	}
+	for i := 0; i < 8; i++ {
+		if _, err := runCmd(cmdTimeout, bin, "-D", "INPUT", "-j", iptablesChain); err != nil {
+			break
+		}
+	}
+	_, _ = runCmd(cmdTimeout, bin, "-F", iptablesChain)
+	_, _ = runCmd(cmdTimeout, bin, "-X", iptablesChain)
+}
+
 func applyIptablesFamily(bin, stack string, intent v2.FirewallIntent, holes []v2.FirewallHole) error {
 	chain := iptablesChain
-	_, _ = runCmd(cmdTimeout, bin, "-D", "INPUT", "-j", chain)
-	_, _ = runCmd(cmdTimeout, bin, "-F", chain)
-	_, _ = runCmd(cmdTimeout, bin, "-X", chain)
+	removeIptablesChain(bin)
 	if intentIdle(intent) {
 		return nil
 	}
@@ -1014,68 +1086,125 @@ func clearUfwPlusRules() {
 	}
 }
 
+func applyUFWFamily(stack string, items []ufwQueuedRule, defaultDeny bool) error {
+	if len(items) == 0 && !defaultDeny {
+		return nil
+	}
+	statusOut, err := runCmd(cmdTimeout, "ufw", "status", "numbered")
+	if err != nil {
+		return err
+	}
+	toInsert, appendDrop, err := planUFWFamily(statusOut, stack, items, defaultDeny)
+	if err != nil {
+		return err
+	}
+	n4, n6 := parseUFWRuleCounts(statusOut)
+	existingCount := n4
+	pos := 1
+	if stack == v2.FirewallStackV6 {
+		existingCount = n6
+		pos = n4 + 1
+	}
+	for _, item := range toInsert {
+		if existingCount == 0 {
+			out, err := runCmd(cmdTimeout, "ufw", item.args...)
+			if err != nil {
+				return err
+			}
+			if !ufwOutputAdded(out) {
+				return fmt.Errorf("ufw 规则 %s/%s 与宿主机已有规则冲突，请先接管或清理宿主机规则", item.rule.Port, item.rule.Protocol)
+			}
+			continue
+		}
+		insertArgs := append([]string{"insert", strconv.Itoa(pos)}, item.args...)
+		out, err := runCmd(cmdTimeout, "ufw", insertArgs...)
+		if err != nil {
+			return err
+		}
+		if ufwOutputInserted(out) {
+			pos++
+			continue
+		}
+		return fmt.Errorf("ufw 规则 %s/%s 与宿主机已有规则冲突，请先接管或清理宿主机规则", item.rule.Port, item.rule.Protocol)
+	}
+	if !defaultDeny {
+		return nil
+	}
+	dropArgs := ufwDropAll(stack)
+	if existingCount == 0 || appendDrop {
+		out, err := runCmd(cmdTimeout, "ufw", dropArgs...)
+		if err != nil {
+			return err
+		}
+		if !ufwOutputAdded(out) {
+			return fmt.Errorf("ufw 默认拒绝规则与宿主机已有规则冲突，请先接管或清理宿主机规则")
+		}
+		return nil
+	}
+	insertArgs := append([]string{"insert", strconv.Itoa(pos)}, dropArgs...)
+	out, err := runCmd(cmdTimeout, "ufw", insertArgs...)
+	if err != nil {
+		return err
+	}
+	if !ufwOutputInserted(out) {
+		return fmt.Errorf("ufw 默认拒绝规则与宿主机已有规则冲突，请先接管或清理宿主机规则")
+	}
+	return nil
+}
+
 func applyUFW(intent v2.FirewallIntent, holes []v2.FirewallHole) error {
 	clearUfwPlusRules()
 	if intentIdle(intent) {
 		return nil
 	}
-	for _, rule := range enabledRules(intent) {
-		var ufwErr error
+	var v4Items, v6Items []ufwQueuedRule
+	seen := map[string]struct{}{}
+	enqueue := func(rule v2.FirewallRule) {
 		eachStackedRule(rule, func(next v2.FirewallRule) {
-			if ufwErr != nil {
+			key := ufwRuleMatchKey(next)
+			if _, dup := seen[key]; dup {
 				return
 			}
-			_, ufwErr = runCmd(cmdTimeout, "ufw", ufwArgs(next)...)
+			seen[key] = struct{}{}
+			item := ufwQueuedRule{
+				args:   ufwArgs(next),
+				isDeny: next.Action == v2.FirewallActionDeny,
+				rule:   next,
+			}
+			if next.Stack == v2.FirewallStackV6 {
+				v6Items = append(v6Items, item)
+			} else {
+				v4Items = append(v4Items, item)
+			}
 		})
-		if ufwErr != nil {
-			return ufwErr
-		}
+	}
+	for _, rule := range enabledRules(intent) {
+		enqueue(rule)
 	}
 	if intent.DefaultDeny4 || intent.DefaultDeny6 {
 		for _, hole := range holes {
 			if !holeSafe(hole) {
 				continue
 			}
-			var holeErr error
-			eachStackedRule(v2.FirewallRule{
+			enqueue(v2.FirewallRule{
 				Action:   v2.FirewallActionAllow,
 				Protocol: hole.Protocol,
 				Port:     hole.Port,
 				Stack:    hole.Stack,
 				Comment:  hole.Comment,
 				ID:       "hole",
-			}, func(next v2.FirewallRule) {
-				if holeErr != nil {
-					return
-				}
-				_, holeErr = runCmd(cmdTimeout, "ufw", ufwArgs(next)...)
 			})
-			if holeErr != nil {
-				return holeErr
-			}
 		}
-		var keepErr error
 		eachKeepRule(intent, func(rule v2.FirewallRule) {
-			if keepErr != nil {
-				return
-			}
-			_, keepErr = runCmd(cmdTimeout, "ufw", ufwArgs(rule)...)
+			enqueue(rule)
 		})
-		if keepErr != nil {
-			return keepErr
-		}
-		if intent.DefaultDeny4 && stackAllowed(v2.FirewallStackV4) {
-			if _, err := runCmd(cmdTimeout, "ufw", ufwDropAll(v2.FirewallStackV4)...); err != nil {
-				return err
-			}
-		}
-		if intent.DefaultDeny6 && stackAllowed(v2.FirewallStackV6) {
-			if _, err := runCmd(cmdTimeout, "ufw", ufwDropAll(v2.FirewallStackV6)...); err != nil {
-				return err
-			}
-		}
 	}
-	return nil
+	deny4 := intent.DefaultDeny4 && stackAllowed(v2.FirewallStackV4)
+	deny6 := intent.DefaultDeny6 && stackAllowed(v2.FirewallStackV6)
+	if err := applyUFWFamily(v2.FirewallStackV4, v4Items, deny4); err != nil {
+		return err
+	}
+	return applyUFWFamily(v2.FirewallStackV6, v6Items, deny6)
 }
 
 func ufwDropAll(stack string) []string {
@@ -1103,38 +1232,45 @@ func ufwArgs(rule v2.FirewallRule) []string {
 	}
 	args = append(args, "to", "any")
 	if !allPorts(rule.Port) {
-		args = append(args, "port", strings.ReplaceAll(rule.Port, "-", ":"))
+		args = append(args, "port", canonicalUFWPort(rule.Port))
 	}
 	args = append(args, "comment", plusComment(rule.ID))
 	return args
 }
 
 func applyFirewalld(intent v2.FirewallIntent, holes []v2.FirewallHole) error {
-	removeFirewalldChain("ipv4")
-	removeFirewalldChain("ipv6")
+	// Apply runtime rules only before watchdogOK(); permanent direct rules are
+	// committed in commitApplied() after watchdog succeeds so firewall-cmd
+	// --reload truly rolls back to the last known-good state on failure.
+	return applyFirewalldScope(intent, holes, false)
+}
+
+func applyFirewalldScope(intent v2.FirewallIntent, holes []v2.FirewallHole, permanent bool) error {
+	removeFirewalldChain("ipv4", permanent)
+	removeFirewalldChain("ipv6", permanent)
 	if intentIdle(intent) {
 		return nil
-	}
-	for _, perm := range []bool{false, true} {
-		_ = firewalldDirect(perm, "--add-chain", "ipv4", "filter", iptablesChain)
-		_ = firewalldDirect(perm, "--add-chain", "ipv6", "filter", iptablesChain)
-		_ = firewalldDirect(perm, "--add-rule", "ipv4", "filter", "INPUT", "0", "-j", iptablesChain)
-		_ = firewalldDirect(perm, "--add-rule", "ipv6", "filter", "INPUT", "0", "-j", iptablesChain)
 	}
 	prio := 1
 	add := func(family string, args []string) error {
 		cmd := append([]string{"--add-rule", family, "filter", iptablesChain, strconv.Itoa(prio)}, args...)
 		prio++
-		if err := firewalldDirect(false, cmd...); err != nil {
-			return err
-		}
-		_ = firewalldDirect(true, cmd...)
-		return nil
+		return firewalldDirect(permanent, cmd...)
 	}
 	if stackAllowed(v2.FirewallStackV4) {
-		_ = add("ipv4", []string{"-i", "lo", "-j", "ACCEPT"})
+		if err := firewalldDirect(permanent, "--add-chain", "ipv4", "filter", iptablesChain); err != nil {
+			return err
+		}
+		if err := firewalldDirect(permanent, "--add-rule", "ipv4", "filter", "INPUT", "0", "-j", iptablesChain); err != nil {
+			return err
+		}
+		if err := add("ipv4", []string{"-i", "lo", "-j", "ACCEPT"}); err != nil {
+			return err
+		}
 		if err := add("ipv4", []string{"-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"}); err != nil {
-			_ = add("ipv4", []string{"-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"})
+			if err := add("ipv4", []string{"-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"}); err != nil {
+				return err
+			}
 		}
 		_ = add("ipv4", []string{"-p", "icmp", "--icmp-type", "destination-unreachable", "-j", "ACCEPT"})
 		_ = add("ipv4", []string{"-p", "icmp", "--icmp-type", "time-exceeded", "-j", "ACCEPT"})
@@ -1143,9 +1279,19 @@ func applyFirewalld(intent v2.FirewallIntent, holes []v2.FirewallHole) error {
 		}
 	}
 	if stackAllowed(v2.FirewallStackV6) {
-		_ = add("ipv6", []string{"-i", "lo", "-j", "ACCEPT"})
+		if err := firewalldDirect(permanent, "--add-chain", "ipv6", "filter", iptablesChain); err != nil {
+			return err
+		}
+		if err := firewalldDirect(permanent, "--add-rule", "ipv6", "filter", "INPUT", "0", "-j", iptablesChain); err != nil {
+			return err
+		}
+		if err := add("ipv6", []string{"-i", "lo", "-j", "ACCEPT"}); err != nil {
+			return err
+		}
 		if err := add("ipv6", []string{"-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"}); err != nil {
-			_ = add("ipv6", []string{"-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"})
+			if err := add("ipv6", []string{"-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT"}); err != nil {
+				return err
+			}
 		}
 		_ = add("ipv6", []string{"-p", "ipv6-icmp", "--icmpv6-type", "neighbour-solicitation", "-j", "ACCEPT"})
 		_ = add("ipv6", []string{"-p", "ipv6-icmp", "--icmpv6-type", "neighbour-advertisement", "-j", "ACCEPT"})
@@ -1222,11 +1368,10 @@ func applyFirewalld(intent v2.FirewallIntent, holes []v2.FirewallHole) error {
 	return nil
 }
 
-func removeFirewalldChain(family string) {
-	for _, perm := range []bool{false, true} {
-		_ = firewalldDirect(perm, "--remove-rule", family, "filter", "INPUT", "0", "-j", iptablesChain)
-		_ = firewalldDirect(perm, "--remove-chain", family, "filter", iptablesChain)
-	}
+func removeFirewalldChain(family string, permanent bool) {
+	_ = firewalldDirect(permanent, "--remove-rules", family, "filter", iptablesChain)
+	_ = firewalldDirect(permanent, "--remove-rule", family, "filter", "INPUT", "0", "-j", iptablesChain)
+	_ = firewalldDirect(permanent, "--remove-chain", family, "filter", iptablesChain)
 }
 
 func firewalldDirect(permanent bool, args ...string) error {
@@ -1236,4 +1381,64 @@ func firewalldDirect(permanent bool, args ...string) error {
 	}
 	_, err := runCmd(cmdTimeout, "firewall-cmd", cmd...)
 	return err
+}
+
+func ufwRuleIndex(comment string) int {
+	raw := strings.TrimSpace(strings.TrimPrefix(comment, "ufw #"))
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func splitShellArgs(raw string) []string {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	var quote byte
+	escaped := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if escaped {
+			cur.WriteByte(c)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if quote != 0 {
+			if c == '\\' && quote == '"' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+				continue
+			}
+			cur.WriteByte(c)
+			inToken = true
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+			inToken = true
+		case '"', '\'':
+			quote = c
+			inToken = true
+		case ' ', '\t', '\r', '\n':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteByte(c)
+			inToken = true
+		}
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args
 }

@@ -31,6 +31,32 @@ func TestNftQuotedTokensSurviveNftArgvJoin(t *testing.T) {
 	}
 }
 
+func TestNftQuotedTokensSanitizesInjectionCharacters(t *testing.T) {
+	injected := nftQuotedTokens([]string{
+		"meta", "nfproto", "ipv4", "tcp", "dport", "443", "accept",
+		"comment", "lite-plus:foo\"\nflush ruleset;\\",
+	})
+	joined := nftArgvJoin(injected)
+	if strings.ContainsAny(joined, "\n\r;\\") {
+		t.Fatalf("injected control/separator chars must be stripped: %q", joined)
+	}
+	if !strings.Contains(joined, `comment "lite-plus:fooflushruleset"`) {
+		t.Fatalf("unexpected sanitized comment output: %q", joined)
+	}
+
+	empty := nftQuotedTokens([]string{
+		"meta", "nfproto", "ipv4", "tcp", "dport", "443", "accept",
+		"comment", "\"\n;\\",
+	})
+	if strings.Contains(nftArgvJoin(empty), "comment") {
+		t.Fatalf("comment clause must be dropped when sanitized mark is empty: %q", nftArgvJoin(empty))
+	}
+}
+
+func nftArgvJoin(args []string) string {
+	return strings.Join(args, " ")
+}
+
 func nftJoinedCommentQuoted(joined string) bool {
 	i := strings.LastIndex(joined, " comment ")
 	if i < 0 {

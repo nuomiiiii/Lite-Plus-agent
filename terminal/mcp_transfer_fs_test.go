@@ -318,3 +318,35 @@ func TestStagedMCPTransferUploadReservesOnlyItsDestination(t *testing.T) {
 		t.Fatalf("preserved file = %q, err = %v", data, err)
 	}
 }
+
+func TestStageMCPTransferUploadReadOnlyTempLinkCleansTempAndPreservesMode(t *testing.T) {
+	dir := t.TempDir()
+	tmp := filepath.Join(dir, ".tmp-ro")
+	target := filepath.Join(dir, "dest-ro.bin")
+	if err := os.WriteFile(tmp, []byte("read-only-payload"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(tmp, 0o600)
+		_ = os.Chmod(target, 0o600)
+	})
+
+	staged, err := StageMCPTransferUploadFile(tmp, target, true)
+	if err != nil {
+		t.Fatalf("StageMCPTransferUploadFile: %v", err)
+	}
+	if err := staged.Commit(); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file %q to be unlinked, stat err=%v", tmp, err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "read-only-payload" {
+		t.Fatalf("target = %q, err=%v", got, err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm()&0o200 != 0 {
+		t.Fatalf("expected read-only mode preserved on target, mode=%o err=%v", info.Mode().Perm(), err)
+	}
+}

@@ -161,6 +161,8 @@ jobs:
           set -euxo pipefail
           echo "Snapshot version: ${VERSION}"
           ls -alR artifacts
+          (cd artifacts && LC_ALL=C sha256sum Lite-Plus-agent-* | LC_ALL=C sort -k2 > SHA256SUMS)
+          cat artifacts/SHA256SUMS
 
           if gh release view "${VERSION}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "Release ${VERSION} already exists, deleting it before recreation..."
@@ -173,7 +175,8 @@ jobs:
             --title "${VERSION}" \
             --notes "Automated snapshot build (${VERSION}) from commit ${{ github.sha }}." \
             --prerelease \
-            artifacts/Lite-Plus-agent-*
+            artifacts/Lite-Plus-agent-* \
+            artifacts/SHA256SUMS
 
           gh release list \
             --repo "${{ github.repository }}" \

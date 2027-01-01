@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/nuomiiiii/lite-agent/nodemgt/quota"
 )
 
 var ErrCoreNotLinked = errors.New("core library is not linked into this Agent build")
@@ -42,20 +44,28 @@ type RouteSpec struct {
 }
 
 type UserSpec struct {
-	ID            string
-	UUID          string
-	Username      string
-	Password      string
-	QuotaBytes    int64
-	UsedBytes     int64
-	RateLimitBps  int64
-	DeviceLimit   int // unique client IP cap; 0 = unlimited. not a device/session cap.
-	Disabled      bool
-	Expired       bool
-	Flow          string
-	ExpiresAt     *time.Time
-	CredExpiresAt *time.Time
-	InboundIDs    []string
+	ID                string
+	UUID              string
+	Username          string
+	Password          string
+	QuotaBytes        int64
+	UsedBytes         int64
+	TrafficMultiplier *float64
+	RateLimitBps      int64
+	DeviceLimit       int // unique client IP cap; 0 = unlimited. not a device/session cap.
+	Disabled          bool
+	Expired           bool
+	Flow              string
+	ExpiresAt         *time.Time
+	CredExpiresAt     *time.Time
+	InboundIDs        []string
+}
+
+func (u UserSpec) EffectiveTrafficMultiplier() float64 {
+	if u.TrafficMultiplier == nil {
+		return 1
+	}
+	return quota.NormalizeMultiplier(*u.TrafficMultiplier)
 }
 
 type Snapshot struct {
@@ -332,9 +342,13 @@ func indexLoginNames(u UserSpec, dest map[string]UserSpec) {
 	}
 	add := func(name string) {
 		name = strings.TrimSpace(name)
-		if name != "" {
-			dest[name] = u
+		if name == "" {
+			return
 		}
+		if prev, exists := dest[name]; exists && prev.ID != u.ID {
+			return
+		}
+		dest[name] = u
 	}
 	if user, _, ok := socksIdentity(u); ok {
 		add(user)
@@ -357,6 +371,14 @@ func splitPEM(block string) []string {
 		if strings.TrimSpace(line) != "" {
 			out = append(out, line)
 		}
+	}
+	return out
+}
+
+func cloneDeniedSet(src map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(src))
+	for k := range src {
+		out[k] = struct{}{}
 	}
 	return out
 }

@@ -92,7 +92,7 @@ func TestServeSpliceWritesProxyProtocol(t *testing.T) {
 	defer func() {
 		_ = frontLn.Close()
 		front.mu.Lock()
-		for _, c := range front.conns {
+		for c := range front.conns {
 			_ = c.Close()
 		}
 		front.mu.Unlock()

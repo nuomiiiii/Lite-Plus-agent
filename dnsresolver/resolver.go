@@ -7,8 +7,10 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pkg_flags "github.com/nuomiiiii/lite-agent/cmd/flags"
@@ -97,10 +99,14 @@ func GetCustomResolver() *net.Resolver {
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 			d := net.Dialer{Timeout: 10 * time.Second}
 
+			dialNet := "udp"
+			if strings.HasPrefix(strings.ToLower(network), "tcp") {
+				dialNet = "tcp"
+			}
 			// 优先使用自定义 DNS 服务器
 			dnsServer := getCurrentDNSServer()
 			if dnsServer != "" {
-				if conn, err := d.DialContext(ctx, "udp", dnsServer); err == nil {
+				if conn, err := d.DialContext(ctx, dialNet, dnsServer); err == nil {
 					return conn, nil
 				}
 			}
@@ -110,7 +116,7 @@ func GetCustomResolver() *net.Resolver {
 				if server == dnsServer {
 					continue
 				}
-				if conn, err := d.DialContext(ctx, "udp", server); err == nil {
+				if conn, err := d.DialContext(ctx, dialNet, server); err == nil {
 					return conn, nil
 				}
 			}
@@ -120,11 +126,7 @@ func GetCustomResolver() *net.Resolver {
 	}
 }
 
-// buildTransport 构建带有自定义解析/拨号策略的 HTTP 传输层，可注入 TLS 配置
-func buildTransport(timeout time.Duration, tlsConfig *tls.Config) *http.Transport {
-	return buildTransportWithPreference(timeout, tlsConfig, "")
-}
-
+// buildTransportWithPreference 构建带有自定义解析/拨号策略的 HTTP 传输层，可注入 TLS 配置
 func buildTransportWithPreference(timeout time.Duration, tlsConfig *tls.Config, preferIPVersion string) *http.Transport {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -141,19 +143,7 @@ func buildTransportWithPreference(timeout time.Duration, tlsConfig *tls.Config, 
 			if err != nil {
 				return nil, err
 			}
-			sortIPsByPreference(ips, preferIPVersion)
-			for _, ip := range ips {
-				dialer := &net.Dialer{
-					Timeout:   timeout,
-					KeepAlive: 30 * time.Second,
-					DualStack: true,
-				}
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
-				if err == nil {
-					return conn, nil
-				}
-			}
-			return nil, fmt.Errorf("failed to dial to any of the resolved IPs")
+			return dialResolvedIPs(ctx, network, port, ips, timeout, preferIPVersion)
 		},
 		MaxIdleConns:          32,
 		MaxIdleConnsPerHost:   4,
@@ -167,20 +157,27 @@ func buildTransportWithPreference(timeout time.Duration, tlsConfig *tls.Config, 
 }
 
 func GetHTTPClient(timeout time.Duration) *http.Client {
-	return getHTTPClient(timeout, "")
+	return getHTTPClientWithTLS(timeout, "", flags.IgnoreUnsafeCert)
+}
+
+// GetStrictHTTPClient returns an HTTP client that always enforces TLS
+// certificate verification regardless of --ignore-unsafe-cert. Use this for
+// external public endpoints such as GitHub release APIs and self-update downloads.
+func GetStrictHTTPClient(timeout time.Duration) *http.Client {
+	return getHTTPClientWithTLS(timeout, "", false)
 }
 
 // GetHTTPClientWithPreference 返回一个使用自定义解析器并按指定 IP 版本排序的 HTTP 客户端。
 // preferIPVersion 为 "4" 或 "6" 时固定优先对应地址；为空时保留自动选择逻辑。
 func GetHTTPClientWithPreference(timeout time.Duration, preferIPVersion string) *http.Client {
-	return getHTTPClient(timeout, normalizeIPVersionPreference(preferIPVersion))
+	return getHTTPClientWithTLS(timeout, normalizeIPVersionPreference(preferIPVersion), flags.IgnoreUnsafeCert)
 }
 
-func getHTTPClient(timeout time.Duration, preferIPVersion string) *http.Client {
+func getHTTPClientWithTLS(timeout time.Duration, preferIPVersion string, ignoreUnsafeCert bool) *http.Client {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	key := httpClientKey{timeout: timeout, ignoreUnsafeCert: flags.IgnoreUnsafeCert, preferIPVersion: preferIPVersion}
+	key := httpClientKey{timeout: timeout, ignoreUnsafeCert: ignoreUnsafeCert, preferIPVersion: preferIPVersion}
 	httpClientMu.Lock()
 	defer httpClientMu.Unlock()
 	if client := httpClients[key]; client != nil {
@@ -188,7 +185,7 @@ func getHTTPClient(timeout time.Duration, preferIPVersion string) *http.Client {
 	}
 	client := &http.Client{
 		Transport: buildTransportWithPreference(timeout, &tls.Config{
-			InsecureSkipVerify: flags.IgnoreUnsafeCert,
+			InsecureSkipVerify: ignoreUnsafeCert,
 		}, preferIPVersion),
 		Timeout: timeout,
 	}
@@ -201,20 +198,11 @@ func GetNetDialer(timeout time.Duration) *net.Dialer {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-
 	return &net.Dialer{
 		Timeout:   timeout,
 		KeepAlive: 30 * time.Second,
 		Resolver:  GetCustomResolver(),
 	}
-}
-
-// GetDialContext 返回一个自定义 DialContext：
-// - 使用自定义解析器解析主机名
-// - 根据本机网络自动选择 IPv4 或 IPv6 优先
-// - 逐个 IP 进行连接尝试，直到成功或全部失败
-func GetDialContext(timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return GetDialContextWithPreference(timeout, "")
 }
 
 // GetDialContextWithPreference 返回一个可显式指定 IPv4/IPv6 优先级的 DialContext。
@@ -242,22 +230,230 @@ func GetDialContextWithPreference(timeout time.Duration, preferIPVersion string)
 			return nil, err
 		}
 
-		sortIPsByPreference(ips, preferIPVersion)
+		return dialResolvedIPs(ctx, network, port, ips, timeout, preferIPVersion)
+	}
+}
 
-		// 逐个 IP 尝试连接
-		for _, ip := range ips {
-			d := &net.Dialer{
-				Timeout:   timeout,
-				KeepAlive: 30 * time.Second,
-				DualStack: true,
+const (
+	happyEyeballsDelay     = 250 * time.Millisecond
+	maxPerAttemptDialWait  = 30 * time.Second
+)
+
+func perAttemptDialTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 || timeout > maxPerAttemptDialWait {
+		return maxPerAttemptDialWait
+	}
+	return timeout
+}
+
+// dialResolvedIPs races IPv4/IPv6 connections with RFC 8305 Happy Eyeballs
+// staggering when no explicit IP version preference is forced, so a silently
+// blackholed address family does not stall the entire connection timeout.
+// When preferIPVersion ("4" or "6") is explicitly forced, all preferred-family
+// addresses are attempted before falling back to the secondary family.
+func dialResolvedIPs(ctx context.Context, network, port string, ips []string, timeout time.Duration, preferIPVersion string) (net.Conn, error) {
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("failed to dial: no resolved IPs")
+	}
+	preferIPVersion = normalizeIPVersionPreference(preferIPVersion)
+	if preferIPVersion != "" {
+		primary, secondary := partitionIPsByFamily(ips, preferIPVersion)
+		if len(primary) == 0 && len(secondary) == 0 {
+			return nil, fmt.Errorf("failed to dial: no valid resolved IPs")
+		}
+		if len(primary) > 0 {
+			primaryTimeout := timeout
+			if len(secondary) > 0 && timeout > 0 {
+				const minPrimaryTimeout = 100 * time.Millisecond
+				half := perAttemptDialTimeout(timeout) / 2
+				if half < minPrimaryTimeout {
+					if timeout < minPrimaryTimeout {
+						half = timeout
+					} else {
+						half = minPrimaryTimeout
+					}
+				}
+				if half < primaryTimeout {
+					primaryTimeout = half
+				}
 			}
-			c, err := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
-			if err == nil {
-				return c, nil
+			conn, err := dialCandidateBatch(ctx, network, port, primary, primaryTimeout)
+			if err == nil || len(secondary) == 0 || ctx.Err() != nil {
+				return conn, err
+			}
+			secConn, secErr := dialCandidateBatch(ctx, network, port, secondary, timeout)
+			if secErr == nil {
+				return secConn, nil
+			}
+			return nil, err
+		}
+		return dialCandidateBatch(ctx, network, port, secondary, timeout)
+	}
+	ordered := orderIPsForDial(ips, "")
+	if len(ordered) == 0 {
+		return nil, fmt.Errorf("failed to dial: no valid resolved IPs")
+	}
+	return dialCandidateBatch(ctx, network, port, ordered, timeout)
+}
+
+func dialCandidateBatch(ctx context.Context, network, port string, ordered []string, timeout time.Duration) (net.Conn, error) {
+	attemptTimeout := perAttemptDialTimeout(timeout)
+	if len(ordered) == 1 {
+		d := &net.Dialer{Timeout: attemptTimeout, KeepAlive: 30 * time.Second}
+		return d.DialContext(ctx, network, net.JoinHostPort(ordered[0], port))
+	}
+
+	batchTimeout := timeout
+	if batchTimeout <= 0 {
+		batchTimeout = attemptTimeout
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+	defer cancel()
+
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan dialResult, len(ordered))
+	var active int
+	var lastErr error
+	var winnerClaimed atomic.Bool
+
+	startAttempt := func(ip string) {
+		active++
+		go func(targetIP string) {
+			d := &net.Dialer{Timeout: attemptTimeout, KeepAlive: 30 * time.Second}
+			conn, err := d.DialContext(dialCtx, network, net.JoinHostPort(targetIP, port))
+			if err == nil && conn != nil {
+				if dialCtx.Err() != nil || !winnerClaimed.CompareAndSwap(false, true) {
+					_ = conn.Close()
+					conn = nil
+					err = context.Canceled
+				}
+			}
+			results <- dialResult{conn: conn, err: err}
+		}(ip)
+	}
+
+	drainWinnerOnAbort := func() {
+		// If a goroutine won the CAS right as dialCtx expired, close its conn
+		// once it arrives so no TCP socket leaks.
+		if !winnerClaimed.CompareAndSwap(false, true) {
+			go func() {
+				for i := 0; i < active; i++ {
+					res := <-results
+					if res.conn != nil {
+						_ = res.conn.Close()
+					}
+				}
+			}()
+		}
+	}
+
+	idx := 0
+	startAttempt(ordered[idx])
+	idx++
+
+	timer := time.NewTimer(happyEyeballsDelay)
+	defer timer.Stop()
+
+	for active > 0 {
+		if idx < len(ordered) {
+			select {
+			case res := <-results:
+				active--
+				if res.err == nil && res.conn != nil {
+					cancel()
+					return res.conn, nil
+				}
+				lastErr = res.err
+				// Previous attempt failed immediately; start the next candidate right away.
+				startAttempt(ordered[idx])
+				idx++
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(happyEyeballsDelay)
+			case <-timer.C:
+				startAttempt(ordered[idx])
+				idx++
+				if idx < len(ordered) {
+					timer.Reset(happyEyeballsDelay)
+				}
+			case <-dialCtx.Done():
+				drainWinnerOnAbort()
+				return nil, dialCtx.Err()
+			}
+		} else {
+			select {
+			case res := <-results:
+				active--
+				if res.err == nil && res.conn != nil {
+					cancel()
+					return res.conn, nil
+				}
+				lastErr = res.err
+			case <-dialCtx.Done():
+				drainWinnerOnAbort()
+				return nil, dialCtx.Err()
 			}
 		}
-		return nil, fmt.Errorf("failed to dial to any of the resolved IPs")
 	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("failed to dial to any of the resolved IPs: %w", lastErr)
+	}
+	return nil, fmt.Errorf("failed to dial to any of the resolved IPs")
+}
+
+func partitionIPsByFamily(ips []string, preferIPVersion string) (primary, secondary []string) {
+	var v4, v6 []string
+	for _, ip := range ips {
+		addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+		if err != nil {
+			continue
+		}
+		normalized := addr.String()
+		if addr.Is4() || addr.Is4In6() {
+			v4 = append(v4, normalized)
+		} else {
+			v6 = append(v6, normalized)
+		}
+	}
+	if preferIPVersion == "6" {
+		return v6, v4
+	}
+	return v4, v6
+}
+
+func orderIPsForDial(ips []string, preferIPVersion string) []string {
+	preferIPVersion = normalizeIPVersionPreference(preferIPVersion)
+	if preferIPVersion != "" {
+		primary, secondary := partitionIPsByFamily(ips, preferIPVersion)
+		return append(primary, secondary...)
+	}
+	v4, v6 := partitionIPsByFamily(ips, "4")
+	// Interleave families so the staggered Happy Eyeballs attempt always races the other family next.
+	primary, secondary := v4, v6
+	if !preferIPv4First() {
+		primary, secondary = v6, v4
+	}
+	out := make([]string, 0, len(primary)+len(secondary))
+	maxLen := len(primary)
+	if len(secondary) > maxLen {
+		maxLen = len(secondary)
+	}
+	for i := 0; i < maxLen; i++ {
+		if i < len(primary) {
+			out = append(out, primary[i])
+		}
+		if i < len(secondary) {
+			out = append(out, secondary[i])
+		}
+	}
+	return out
 }
 
 func normalizeIPVersionPreference(preferIPVersion string) string {
@@ -265,33 +461,6 @@ func normalizeIPVersionPreference(preferIPVersion string) string {
 		return preferIPVersion
 	}
 	return ""
-}
-
-func sortIPsByPreference(ips []string, preferIPVersion string) {
-	preferIPVersion = normalizeIPVersionPreference(preferIPVersion)
-	if preferIPVersion == "" {
-		// 根据本机是否具备 IPv4 动态排序
-		if preferIPv4First() {
-			preferIPVersion = "4"
-		} else {
-			preferIPVersion = "6"
-		}
-	}
-
-	preferred := make([]string, 0, len(ips))
-	others := make([]string, 0, len(ips))
-	for _, ip := range ips {
-		parsedIP := net.ParseIP(ip)
-		isIPv4 := parsedIP != nil && parsedIP.To4() != nil
-		isIPv6 := parsedIP != nil && parsedIP.To4() == nil
-		if (preferIPVersion == "4" && isIPv4) || (preferIPVersion == "6" && isIPv6) {
-			preferred = append(preferred, ip)
-		} else {
-			others = append(others, ip)
-		}
-	}
-	n := copy(ips, preferred)
-	copy(ips[n:], others)
 }
 
 // preferIPv4First 检测本机是否存在可用的 IPv4 地址，若没有则在连接尝试中优先 IPv6

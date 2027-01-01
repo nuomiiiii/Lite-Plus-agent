@@ -88,6 +88,9 @@ func processFirewallEvent(conn *ws.SafeConn, method string, params interface{}) 
 	if !pkg_flags.RemoteControlEnabled() {
 		var req struct {
 			RequestID string `json:"request_id"`
+			Intent    struct {
+				Revision uint64 `json:"revision"`
+			} `json:"intent"`
 		}
 		_ = v2.BindParams(params, &req)
 		go reportFirewallResult(conn, v2.FirewallResultParams{
@@ -95,6 +98,7 @@ func processFirewallEvent(conn *ws.SafeConn, method string, params interface{}) 
 			Kind:      kind,
 			Status:    v2.FirewallStatusError,
 			Error:     "remote control is disabled.",
+			Revision:  req.Intent.Revision,
 		})
 		return true
 	}

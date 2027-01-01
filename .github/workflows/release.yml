@@ -69,17 +69,45 @@ jobs:
             true
           fi
           go build -tags with_quic,with_utls -trimpath -ldflags="-s -w -X github.com/nuomiiiii/lite-agent/update.CurrentVersion=${INTERNAL_VERSION} -X github.com/nuomiiiii/lite-agent/update.Repo=${{ github.repository }}" -o "$BINARY_NAME"
+          echo "BINARY_NAME=${BINARY_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload binary as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lite-Plus-agent-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ${{ env.BINARY_NAME }}
+          if-no-files-found: error
 
       - name: Upload binary to release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
-          BINARY_NAME=Lite-Plus-agent-${{ matrix.goos }}-${{ matrix.goarch }}
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            BINARY_NAME=${BINARY_NAME}.exe
-          elif [ "${{ matrix.goos }}" = "darwin" ]; then
-            true
-          fi
+          set -euo pipefail
           gh release upload "$VERSION" "$BINARY_NAME" --repo "${{ github.repository }}" --clobber
+        shell: bash
+
+  publish-checksums:
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    needs: [build-and-attach]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate and upload SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd artifacts && LC_ALL=C sha256sum Lite-Plus-agent-* | LC_ALL=C sort -k2 > SHA256SUMS)
+          cat artifacts/SHA256SUMS
+          gh release upload "$VERSION" artifacts/SHA256SUMS --repo "${{ github.repository }}" --clobber
         shell: bash

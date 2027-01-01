@@ -46,7 +46,7 @@ func installOrUpdateNftables(bool, bool) error { return nil }
 
 func ptrCap(cap v2.ProtectionCapability) *v2.ProtectionCapability { return &cap }
 
-func enableProtectionRuntimeLocked(*persistedProtection, bool) error {
+func enableProtectionRuntimeLocked(*persistedProtection) error {
 	return nil
 }
 

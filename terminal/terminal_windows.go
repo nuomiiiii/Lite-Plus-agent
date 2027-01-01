@@ -8,15 +8,34 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/UserExistsError/conpty"
+	"golang.org/x/sys/windows"
 )
 
-func newTerminalImpl() (*terminalImpl, error) {
-	shell := windowsTerminalCommandLine(exec.LookPath)
+func lookupSystemWindowsShell(name string) (string, error) {
+	if sysDir, err := windows.GetSystemDirectory(); err == nil && sysDir != "" {
+		var candidate string
+		if strings.EqualFold(name, "powershell.exe") {
+			candidate = filepath.Join(sysDir, "WindowsPowerShell", "v1.0", "powershell.exe")
+		} else if strings.EqualFold(name, "cmd.exe") {
+			candidate = filepath.Join(sysDir, "cmd.exe")
+		}
+		if candidate != "" {
+			if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+				return candidate, nil
+			}
+		}
+	}
+	return exec.LookPath(name)
+}
 
-	// 远程 Shell 从当前账户主目录启动，与 SSH 等常规登录体验一致。
-	workingDir := terminalWorkingDirectory()
+func newTerminalImplWithDir(startDir string) (*terminalImpl, error) {
+	shell := windowsTerminalCommandLine(lookupSystemWindowsShell)
+
+	// 远程 Shell 优先使用请求的起始目录，不存在或非目录时回退到账户主目录。
+	workingDir := resolveTerminalWorkingDirectory(startDir)
 
 	// 启动 ConPTY
 	tty, err := conpty.Start(shell, conpty.ConPtyWorkDir(workingDir))
@@ -31,7 +50,17 @@ func newTerminalImpl() (*terminalImpl, error) {
 		term: &windowsTerminal{
 			tty: tty,
 		},
+		shellFamily: windowsShellFamily(shell),
 	}, nil
+}
+
+func resolveTerminalWorkingDirectory(startDir string) string {
+	if cleaned, err := ValidateCommandWorkingDir(startDir); err == nil && cleaned != "" {
+		if info, statErr := os.Lstat(cleaned); statErr == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 && info.IsDir() {
+			return cleaned
+		}
+	}
+	return terminalWorkingDirectory()
 }
 
 func terminalWorkingDirectory() string {

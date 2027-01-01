@@ -69,12 +69,36 @@ func (c *singBoxCore) LiveInbounds() bool {
 func (c *singBoxCore) Start(_ context.Context, inbounds []InboundSpec) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	prev := c.inbounds
+	prevIn := c.inbounds
+	prevDenied := cloneDeniedSet(c.denied)
+	if c.denied == nil {
+		c.denied = map[string]struct{}{}
+	}
+	for _, u := range c.users {
+		if userLive(u) {
+			delete(c.denied, u.ID)
+		}
+	}
 	c.inbounds = coreInbounds("sing-box", inbounds)
-	c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
 	if err := c.applyIfChangedLocked(); err != nil {
-		c.inbounds = prev
-		c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+		c.denied = prevDenied
+		c.users = append([]UserSpec(nil), c.lastUsers...)
+		c.outbounds = append([]OutboundSpec(nil), c.lastOut...)
+		c.routes = append([]RouteSpec(nil), c.lastRoutes...)
+		c.dialStack = c.lastDialStack
+		c.policy.setDialStack(c.dialStack)
+		if c.inst != nil {
+			c.inbounds = append([]InboundSpec(nil), c.lastIn...)
+			c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+		} else {
+			c.inbounds = prevIn
+			if len(c.lastUsers) > 0 || len(c.lastIn) > 0 {
+				c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+			} else {
+				c.policy.sync(nil, c.denied)
+				c.policy.resyncPeers()
+			}
+		}
 		return err
 	}
 	return nil
@@ -90,10 +114,14 @@ func (c *singBoxCore) Stop() error {
 func (c *singBoxCore) StageUsers(users []UserSpec) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.stageUsersLocked(users)
+	c.users = append([]UserSpec(nil), users...)
 }
 
-func (c *singBoxCore) stageUsersLocked(users []UserSpec) {
+func (c *singBoxCore) ApplyUsers(users []UserSpec) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prevUsers := c.users
+	prevDenied := cloneDeniedSet(c.denied)
 	c.users = append([]UserSpec(nil), users...)
 	if c.denied == nil {
 		c.denied = map[string]struct{}{}
@@ -108,13 +136,13 @@ func (c *singBoxCore) stageUsersLocked(users []UserSpec) {
 		check = c.lastIn
 	}
 	c.policy.sync(liveUsers(c.users, c.denied, check), c.denied)
-}
-
-func (c *singBoxCore) ApplyUsers(users []UserSpec) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.stageUsersLocked(users)
-	return c.applyIfChangedLocked()
+	if err := c.applyIfChangedLocked(); err != nil {
+		c.users = prevUsers
+		c.denied = prevDenied
+		c.policy.sync(liveUsers(c.users, c.denied, check), c.denied)
+		return err
+	}
+	return nil
 }
 
 func (c *singBoxCore) CloseUserSessions(userID string) error {
@@ -151,6 +179,10 @@ func (c *singBoxCore) AcknowledgeUsageItem(userID string, maxBytes int64) int64 
 	return c.policy.ackUser(userID, maxBytes)
 }
 
+func (c *singBoxCore) DiscardUserUsage(userID string) {
+	c.policy.discardUser(userID)
+}
+
 func (c *singBoxCore) Presence() []Presence {
 	return c.policy.presence()
 }
@@ -163,7 +195,7 @@ func (c *singBoxCore) matchesBuiltTopologyLocked(nextUsers []UserSpec) bool {
 	for _, in := range c.inbounds {
 		if identityFront(in, c.builtUsers) != identityFront(in, nextLive) ||
 			coreOwnedTLS(in, c.builtUsers) != coreOwnedTLS(in, nextLive) ||
-			policyExitNeeded(in, c.builtUsers, false) != policyExitNeeded(in, nextLive, false) ||
+			policyExitNeededForRoutes(in, c.builtUsers, c.lastOut, c.lastRoutes) != policyExitNeededForRoutes(in, nextLive, c.outbounds, c.routes) ||
 			inboundHasActiveUsers(in, c.builtUsers, false) != inboundHasActiveUsers(in, nextLive, false) {
 			return false
 		}
@@ -176,7 +208,9 @@ func (c *singBoxCore) applyIfChangedLocked() error {
 	if !coreShouldRestart(c.inst != nil, c.inbounds, c.lastIn, nextUsers, c.lastUsers, c.outbounds, c.lastOut, c.routes, c.lastRoutes) &&
 		c.dialStack == c.lastDialStack &&
 		c.matchesBuiltTopologyLocked(nextUsers) {
-		if c.inst == nil && len(c.inbounds) == 0 {
+		if c.inst != nil {
+			c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+		} else if len(c.inbounds) == 0 {
 			c.rememberGood()
 		}
 		return nil
@@ -203,7 +237,7 @@ func (c *singBoxCore) tryDynamicUserSyncLocked(nextUsers []UserSpec) bool {
 	for _, in := range c.inbounds {
 		if identityFront(in, builtLive) != identityFront(in, nextLive) ||
 			coreOwnedTLS(in, builtLive) != coreOwnedTLS(in, nextLive) ||
-			policyExitNeeded(in, builtLive, false) != policyExitNeeded(in, nextLive, false) {
+			policyExitNeededForRoutes(in, builtLive, c.lastOut, c.lastRoutes) != policyExitNeededForRoutes(in, nextLive, c.outbounds, c.routes) {
 			return false
 		}
 		wasActive := inboundHasActiveUsers(in, builtLive, false)
@@ -261,7 +295,11 @@ func (c *singBoxCore) restartLocked() error {
 		c.rememberGood()
 		return nil
 	}
-	inst, cancel, err := startSingBox(raw)
+	c.policy.sync(live, c.denied)
+	c.policy.setDialStack(c.dialStack)
+	releasePreReg := preRegisterFrontLoopbackPorts(fronts)
+	defer releasePreReg()
+	inst, cancel, err := startSingBox(raw, c.policy)
 	if err != nil {
 		c.restoreLastGood()
 		return err
@@ -269,9 +307,6 @@ func (c *singBoxCore) restartLocked() error {
 	c.inst = inst
 	c.cancel = cancel
 	c.builtUsers = append([]UserSpec(nil), live...)
-	c.policy.sync(live, c.denied)
-	c.policy.setDialStack(c.dialStack)
-	attachSingBoxTrackers(c.inst, c.policy)
 	started, err := startPolicyFronts(c.policy, fronts)
 	if err != nil {
 		_ = c.stopLocked()
@@ -304,7 +339,11 @@ func (c *singBoxCore) restoreLastGood() {
 		c.policy.setDialStack(c.dialStack)
 		return
 	}
-	inst, cancel, err := startSingBox(raw)
+	c.policy.sync(live, c.denied)
+	c.policy.setDialStack(c.dialStack)
+	releasePreReg := preRegisterFrontLoopbackPorts(fronts)
+	defer releasePreReg()
+	inst, cancel, err := startSingBox(raw, c.policy)
 	if err != nil {
 		c.dialStack = attempted
 		c.policy.setDialStack(c.dialStack)
@@ -313,13 +352,14 @@ func (c *singBoxCore) restoreLastGood() {
 	c.inst = inst
 	c.cancel = cancel
 	c.builtUsers = append([]UserSpec(nil), live...)
-	c.policy.sync(live, c.denied)
-	c.policy.setDialStack(c.dialStack)
-	attachSingBoxTrackers(c.inst, c.policy)
 	started, ferr := startPolicyFronts(c.policy, fronts)
-	if ferr == nil {
-		c.fronts = started
+	if ferr != nil {
+		_ = c.stopLocked()
+		c.dialStack = attempted
+		c.policy.setDialStack(c.dialStack)
+		return
 	}
+	c.fronts = started
 	c.inbounds = append([]InboundSpec(nil), c.lastIn...)
 }
 
@@ -331,8 +371,8 @@ func attachSingBoxTrackers(inst *box.Box, policy *policyEngine) {
 	inst.Router().AppendTracker(newQuotaTracker(policy))
 }
 
-func startSingBox(raw []byte) (*box.Box, context.CancelFunc, error) {
-	ctx, cancel := context.WithCancel(singBoxContext(context.Background()))
+func startSingBox(raw []byte, policy *policyEngine) (*box.Box, context.CancelFunc, error) {
+	ctx, cancel := context.WithCancel(singBoxContextWithPolicy(context.Background(), policy))
 	opts, err := singjson.UnmarshalExtendedContext[option.Options](ctx, raw)
 	if err != nil {
 		cancel()
@@ -343,6 +383,9 @@ func startSingBox(raw []byte) (*box.Box, context.CancelFunc, error) {
 		cancel()
 		return nil, nil, err
 	}
+	// Attach trackers before inst.Start() spawns any listeners so there is
+	// neither a startup policy-bypass window nor a race on Router.trackers.
+	attachSingBoxTrackers(inst, policy)
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
 		cancel()
@@ -392,15 +435,16 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 		// protocols must bind the public address or device limits see 127.0.0.1.
 		public := singBoxPublicCore(in, users)
 		isIdentity := !public && identityFront(in, users)
+		preserveIdentity := isIdentity && inboundHasUserRoutes(routes, in.ID)
 		var loopUser, loopPass, loopUUID string
-		if isIdentity {
+		if isIdentity && !preserveIdentity {
 			var err error
 			switch proto {
 			case "vless":
 				if loopUUID, err = randomLoopbackUUID(); err != nil {
 					return nil, 0, nil, err
 				}
-			case "http", "socks", "mixed":
+			case "http", "socks":
 				if loopUser, err = randomHex16(); err != nil {
 					return nil, 0, nil, err
 				}
@@ -409,20 +453,6 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 				}
 				loopUsers = append(loopUsers, loopUser)
 			}
-		}
-		var builtLogins map[string]string
-		var builtUUIDs map[string]struct{}
-		if isIdentity {
-			var userAccounts []map[string]string
-			var userClients []map[string]string
-			for _, u := range granted {
-				userAccounts = append(userAccounts, proxyAuthUsers(u)...)
-				if id := vlessUUID(u); id != "" {
-					userClients = append(userClients, map[string]string{"uuid": id})
-				}
-			}
-			builtLogins = builtLoginMapFromAccounts(userAccounts, "username", "password")
-			builtUUIDs = builtUUIDSetFromClients(userClients, "uuid")
 		}
 		if !public {
 			internalPort, err := reserveLoopbackPort()
@@ -439,8 +469,8 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 				false,
 			)
 			if isIdentity {
-				pendingFronts = withFrontLoopbackAuth(pendingFronts, loopUser, loopPass, loopUUID, builtLogins, builtUUIDs)
-				if inboundHasUserRoutes(routes, in.ID) {
+				pendingFronts = withFrontLoopbackAuth(pendingFronts, loopUser, loopPass, loopUUID)
+				if preserveIdentity {
 					pendingFronts = withFrontPreserveIdentity(pendingFronts, true)
 				}
 			}
@@ -468,8 +498,8 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 			if len(authUsers) == 0 {
 				continue
 			}
-			if loopUser != "" {
-				authUsers = append(authUsers, map[string]string{"username": loopUser, "password": loopPass})
+			if isIdentity && !preserveIdentity && loopUser != "" {
+				authUsers = []map[string]string{{"username": loopUser, "password": loopPass}}
 			}
 			item["users"] = authUsers
 		case "http":
@@ -477,11 +507,11 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 			for _, u := range granted {
 				authUsers = append(authUsers, proxyAuthUsers(u)...)
 			}
-			if len(authUsers) == 0 && !inboundAllowTransparent(in) {
+			if len(authUsers) == 0 && (isIdentity || !inboundAllowTransparent(in)) {
 				continue
 			}
-			if loopUser != "" {
-				authUsers = append(authUsers, map[string]string{"username": loopUser, "password": loopPass})
+			if isIdentity && !preserveIdentity && loopUser != "" {
+				authUsers = []map[string]string{{"username": loopUser, "password": loopPass}}
 			}
 			if len(authUsers) > 0 {
 				item["users"] = authUsers
@@ -509,8 +539,8 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 					clients = applyClientFlow(clients, flow)
 				}
 			}
-			if proto == "vless" && loopUUID != "" {
-				clients = append(clients, map[string]string{"uuid": loopUUID})
+			if proto == "vless" && isIdentity && !preserveIdentity && loopUUID != "" {
+				clients = []map[string]string{{"uuid": loopUUID}}
 			}
 			item["users"] = clients
 		case "trojan", "hysteria2", "anytls":
@@ -578,11 +608,11 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 			if identityFront(in, users) {
 				skipIP = append(skipIP, useTag)
 			}
-			if public && !policyExitNeeded(in, users, false) {
+			if public && !policyExitNeededForRoutes(in, users, outbounds, routes) {
 				meterTags = append(meterTags, useTag)
 			}
 		}
-		if policyExitNeeded(in, users, false) {
+		if policyExitNeededForRoutes(in, users, outbounds, routes) {
 			if extra := listenTags[in.ID]; len(extra) > 0 {
 				policyTags = append(policyTags, extra...)
 			} else {
@@ -594,12 +624,13 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 		}
 	}
 	obs := singBoxOutbounds(outbounds)
-	rules := append(singBoxSniffRules(inbounds, listenTags), singBoxRouteRules(routes, outbounds, listenTags, inbounds, users)...)
+	sniffRules := singBoxSniffRules(inbounds, listenTags)
+	routeRules := singBoxRouteRules(routes, outbounds, listenTags, inbounds, users)
 	if len(policyTags) > 0 {
 		var extra []frontSpec
 		var coreIn []map[string]any
 		var err error
-		obs, rules, extra, coreIn, err = attachPolicyExit(obs, rules, users, policyTags, false, outbounds)
+		obs, routeRules, extra, coreIn, err = attachPolicyExit(obs, routeRules, users, policyTags, outbounds)
 		if err != nil {
 			return nil, 0, nil, err
 		}
@@ -612,6 +643,13 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 		items = append(items, coreIn...)
 		fronts = append(fronts, extra...)
 	}
+	tagToIn := make(map[string]string, len(items))
+	for inID, tags := range listenTags {
+		for _, t := range tags {
+			tagToIn[t] = inID
+		}
+	}
+	c.policy.setInboundTags(tagToIn)
 	c.policy.setLoopUsers(loopUsers)
 	c.policy.setSkipCoreIP(skipIP)
 	c.policy.setMeterCore(meterTags)
@@ -621,6 +659,23 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 		"outbounds": obs,
 	}
 	var route map[string]any
+	var rules []map[string]any
+	if len(items) > 0 {
+		// Sniff runs first, then literal IMDS rules block immediately without
+		// forcing local DNS resolution on transit proxy hops. Full DNS-resolved
+		// IMDS + cross-core internal-loopback enforcement runs inside
+		// safeDirectOutbound (covering direct, lite-fallback -> direct, and UDP).
+		guarded := make([]map[string]any, 0, len(sniffRules)+len(routeRules)+2)
+		guarded = append(guarded, sniffRules...)
+		guarded = append(guarded,
+			map[string]any{"domain_suffix": imdsBlockedDomains, "outbound": "block"},
+			map[string]any{"ip_cidr": imdsBlockedCIDRs, "outbound": "block"},
+		)
+		guarded = append(guarded, routeRules...)
+		rules = guarded
+	} else {
+		rules = append(sniffRules, routeRules...)
+	}
 	if len(rules) > 0 {
 		route = map[string]any{"rules": rules, "final": "direct"}
 		if sets := singBoxRuleSets(routes); len(sets) > 0 {
@@ -942,7 +997,11 @@ func singBoxRouteRules(routes []RouteSpec, outbounds []OutboundSpec, inboundTags
 		if len(authUsers) > 0 {
 			item["auth_user"] = authUsers
 		}
-		rules = append(rules, mergeSingBoxGeo(item, parseGeoMatch(splitCSV(rule.Domain), splitCSV(rule.IP))))
+		geo := parseGeoMatch(splitCSV(rule.Domain), splitCSV(rule.IP))
+		if geo.collapsed() {
+			continue
+		}
+		rules = append(rules, mergeSingBoxGeo(item, geo))
 	}
 	return rules
 }
@@ -960,10 +1019,6 @@ func singBoxRulePorts(raw string) (ports []int, ranges []string) {
 		ports = append(ports, n)
 	}
 	return
-}
-
-func singBoxOutboundTLS(settings map[string]any) map[string]any {
-	return singBoxOutboundTLSForProto("", settings)
 }
 
 func singBoxOutboundTLSForProto(proto string, settings map[string]any) map[string]any {
@@ -990,6 +1045,9 @@ func singBoxOutboundTLSForProto(proto string, settings map[string]any) map[strin
 	}
 	if insecure, ok := settings["insecure"].(bool); ok && insecure {
 		tls["insecure"] = true
+	}
+	if pem := currentHopTLSRootPEM(); pem != "" {
+		tls["certificate"] = []string{pem}
 	}
 	if alpn := splitCSV(firstString(settings["alpn"])); len(alpn) > 0 {
 		tls["alpn"] = alpn
