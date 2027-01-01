@@ -1,10 +1,12 @@
 package terminal
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -203,7 +205,7 @@ func TestCopyDirectoryRecursively(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "nested", "notes.txt"), []byte("nested"), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyPath(source, destination); err != nil {
+	if err := copyPathCtx(context.Background(), source, destination); err != nil {
 		t.Fatal(err)
 	}
 	content, err := os.ReadFile(filepath.Join(destination, "nested", "notes.txt"))
@@ -221,7 +223,7 @@ func TestCopyRejectsUnsafeSources(t *testing.T) {
 	if err := os.Mkdir(regularDirectory, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyPath(regularDirectory, filepath.Join(regularDirectory, "nested-copy")); err == nil {
+	if err := copyPathCtx(context.Background(), regularDirectory, filepath.Join(regularDirectory, "nested-copy")); err == nil {
 		t.Fatal("directory was copied into itself")
 	}
 
@@ -231,7 +233,7 @@ func TestCopyRejectsUnsafeSources(t *testing.T) {
 	}
 	symlink := filepath.Join(parent, "link.txt")
 	if err := os.Symlink(regular, symlink); err == nil {
-		if err := copyPath(symlink, filepath.Join(parent, "link-copy")); err == nil {
+		if err := copyPathCtx(context.Background(), symlink, filepath.Join(parent, "link-copy")); err == nil {
 			t.Fatal("symbolic link was copied")
 		}
 	}
@@ -247,7 +249,7 @@ func TestCopyRejectsExistingDestination(t *testing.T) {
 	if err := os.WriteFile(destination, []byte("existing"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyPath(source, destination); err == nil {
+	if err := copyPathCtx(context.Background(), source, destination); err == nil {
 		t.Fatal("copy replaced an existing destination")
 	}
 	content, err := os.ReadFile(destination)
@@ -524,5 +526,57 @@ func TestSessionUploadReservationRespectsTransferLimit(t *testing.T) {
 	manager.startUpload(fileRequest{Type: "file.upload.start", ID: "overflow", Path: filepath.Join(directory, "overflow.bin"), Size: 1})
 	if responseOK(t, writer.last(t)) {
 		t.Fatal("session upload reservation overflow was accepted")
+	}
+}
+
+func TestOverwriteReadOnlyFileLeavesNoTempLeak(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "readonly.txt")
+	if err := os.WriteFile(target, []byte("v1"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(target, 0o600) })
+
+	writer := &recordingFileWriter{}
+	manager := newSyncFileManager(writer)
+	defer manager.close()
+
+	manager.write(context.Background(), fileRequest{
+		Type:      "file.write",
+		ID:        "w1",
+		Path:      target,
+		Content:   "v2",
+		Encoding:  "utf-8",
+		Overwrite: true,
+	})
+	if !responseOK(t, writer.last(t)) {
+		t.Fatalf("write overwrite read-only failed: %#v", writer.last(t))
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "v2" {
+		t.Fatalf("after write target = %q, err=%v", got, err)
+	}
+	if runtime.GOOS == "windows" {
+		if info, err := os.Stat(target); err != nil || info.Mode().Perm()&0o200 != 0 {
+			t.Fatalf("expected read-only mode preserved after write, mode=%o err=%v", info.Mode().Perm(), err)
+		}
+	}
+
+	payload := []byte("v3-upload")
+	manager.startUpload(fileRequest{Type: "file.upload.start", ID: "s1", Path: target, Size: int64(len(payload)), Overwrite: true})
+	uploadID := uploadIDFromResponse(t, writer.last(t))
+	manager.uploadChunk(fileRequest{Type: "file.upload.chunk", ID: "c1", UploadID: uploadID, Data: base64.StdEncoding.EncodeToString(payload)})
+	manager.finishUpload(fileRequest{Type: "file.upload.finish", ID: "f1", UploadID: uploadID})
+	if !responseOK(t, writer.last(t)) {
+		t.Fatalf("upload overwrite read-only failed: %#v", writer.last(t))
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != string(payload) {
+		t.Fatalf("after upload target = %q, err=%v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "readonly.txt" {
+		t.Fatalf("leftover files after read-only overwrite: %v", entries)
 	}
 }

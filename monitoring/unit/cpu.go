@@ -25,6 +25,16 @@ var cpuStaticCache ttlCache[CpuInfo]
 func Cpu() CpuInfo {
 	cpuinfo := CpuStaticInfo()
 
+	if flags.CgroupCPU {
+		if usage, cores, ok := GetCgroupCPUUsage(cpuinfo.CPUCores); ok {
+			cpuinfo.CPUUsage = usage
+			if cores > 0 && cores < cpuinfo.CPUCores {
+				cpuinfo.CPUCores = cores
+			}
+			return cpuinfo
+		}
+	}
+
 	percentages, err := cpu.Percent(0, false)
 	if err == nil && len(percentages) > 0 {
 		cpuinfo.CPUUsage = percentages[0]
@@ -72,6 +82,12 @@ func readCPUStaticInfo() CpuInfo {
 	physicalCores, err := cpu.Counts(false)
 	if err == nil && physicalCores > 0 {
 		cpuinfo.CPUPhysicalCores = physicalCores
+	}
+
+	if flags.CgroupCPU {
+		if quotaCores, ok := CgroupCPULimitCores(); ok && quotaCores > 0 && quotaCores < cpuinfo.CPUCores {
+			cpuinfo.CPUCores = quotaCores
+		}
 	}
 
 	return cpuinfo

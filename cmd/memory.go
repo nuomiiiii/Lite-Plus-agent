@@ -2,15 +2,14 @@ package cmd
 
 import (
 	"log"
-	"math"
 	"os"
 	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	monitoring "github.com/nuomiiiii/lite-agent/monitoring/unit"
 	"github.com/shirou/gopsutil/v4/mem"
 )
 
@@ -20,7 +19,6 @@ const (
 	hostReserveSmall            = 64 << 20
 	hostReserveDefault          = 128 << 20
 	defaultMemoryReleaseMinutes = 10
-	unlimitedCgroup             = int64(math.MaxInt64 / 2)
 	// 512MiB and below still get an auto GOMEMLIMIT so a monitoring-only
 	// agent cannot eat the box. Anything larger skips the cap at startup;
 	// 640/768/891 "small 1G" hosts do not need it and will GC-thrash if capped.
@@ -30,11 +28,6 @@ const (
 var (
 	memoryBudget  = detectMemoryBudget
 	effectiveCPUs = detectEffectiveCPUs
-
-	memoryMu          sync.Mutex
-	envMemoryLimit    bool
-	autoMemoryLimited bool
-	autoMemoryLimit   int64
 )
 
 func configureRuntimeMemory() {
@@ -45,11 +38,7 @@ func configureRuntimeMemory() {
 			runtime.GOMAXPROCS(cpus)
 		}
 	}
-	memoryMu.Lock()
-	envMemoryLimit = os.Getenv("GOMEMLIMIT") != ""
-	autoMemoryLimited = false
-	autoMemoryLimit = 0
-	if !envMemoryLimit {
+	if os.Getenv("GOMEMLIMIT") == "" {
 		total, limited := memoryBudget()
 		kind := "host"
 		if limited {
@@ -58,14 +47,11 @@ func configureRuntimeMemory() {
 		if shouldSetAutoMemoryLimit(total) {
 			limit := pickAgentMemoryLimit(total, cpus, limited)
 			debug.SetMemoryLimit(limit)
-			autoMemoryLimited = true
-			autoMemoryLimit = limit
 			log.Printf("runtime memory limit %dMiB (%s %dMiB, %d cpu)", limit>>20, kind, total>>20, cpus)
 		} else {
 			log.Printf("runtime memory limit skipped (%s %dMiB, %d cpu; GOGC and periodic release only)", kind, total>>20, cpus)
 		}
 	}
-	memoryMu.Unlock()
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
 	}
@@ -191,7 +177,7 @@ func startMemoryRelease(interval time.Duration) {
 }
 
 func detectMemoryBudget() (total int64, limited bool) {
-	if n, ok := readCgroupMemory(); ok {
+	if n, ok := monitoring.CgroupMemoryLimitBytes(); ok {
 		return n, true
 	}
 	v, err := mem.VirtualMemory()
@@ -206,119 +192,11 @@ func detectEffectiveCPUs() int {
 	if n < 1 {
 		n = 1
 	}
-	if c, ok := readCgroupCPUCount(); ok && c < n {
+	if c, ok := monitoring.CgroupCPULimitCores(); ok && c < n {
 		n = c
 	}
 	if n < 1 {
 		return 1
 	}
 	return n
-}
-
-func readCgroupMemory() (int64, bool) {
-	for _, path := range []string{
-		"/sys/fs/cgroup/memory.max",
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes",
-	} {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		if n, ok := parseCgroupBytes(string(raw)); ok {
-			return n, true
-		}
-	}
-	return 0, false
-}
-
-func parseCgroupBytes(raw string) (int64, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.EqualFold(s, "max") {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n <= 0 || n >= unlimitedCgroup {
-		return 0, false
-	}
-	return n, true
-}
-
-func readCgroupCPUCount() (int, bool) {
-	best := 0
-	ok := false
-	if raw, err := os.ReadFile("/sys/fs/cgroup/cpu.max"); err == nil {
-		if n, parsed := parseCPUMax(string(raw)); parsed {
-			best = n
-			ok = true
-		}
-	}
-	if raw, err := os.ReadFile("/sys/fs/cgroup/cpuset.cpus.effective"); err == nil {
-		if n, parsed := parseCPUSet(string(raw)); parsed && (!ok || n < best) {
-			best = n
-			ok = true
-		}
-	} else if raw, err := os.ReadFile("/sys/fs/cgroup/cpuset.cpus"); err == nil {
-		if n, parsed := parseCPUSet(string(raw)); parsed && (!ok || n < best) {
-			best = n
-			ok = true
-		}
-	}
-	if !ok || best < 1 {
-		return 0, false
-	}
-	return best, true
-}
-
-func parseCPUMax(raw string) (int, bool) {
-	fields := strings.Fields(raw)
-	if len(fields) == 0 || strings.EqualFold(fields[0], "max") {
-		return 0, false
-	}
-	quota, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || quota <= 0 {
-		return 0, false
-	}
-	period := int64(100000)
-	if len(fields) > 1 {
-		p, err := strconv.ParseInt(fields[1], 10, 64)
-		if err == nil && p > 0 {
-			period = p
-		}
-	}
-	n := int((quota + period - 1) / period)
-	if n < 1 {
-		n = 1
-	}
-	return n, true
-}
-
-func parseCPUSet(raw string) (int, bool) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return 0, false
-	}
-	n := 0
-	for _, part := range strings.Split(s, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if lo, hi, ok := strings.Cut(part, "-"); ok {
-			a, err1 := strconv.Atoi(strings.TrimSpace(lo))
-			b, err2 := strconv.Atoi(strings.TrimSpace(hi))
-			if err1 != nil || err2 != nil || b < a {
-				return 0, false
-			}
-			n += b - a + 1
-			continue
-		}
-		if _, err := strconv.Atoi(part); err != nil {
-			return 0, false
-		}
-		n++
-	}
-	if n < 1 {
-		return 0, false
-	}
-	return n, true
 }

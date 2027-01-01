@@ -131,6 +131,18 @@ func TestParseNics(t *testing.T) {
 				"enp0s3": {},
 			},
 		},
+		{
+			name:     "whitespace only returns nil",
+			input:    "   ,  ",
+			expected: nil,
+		},
+		{
+			name:  "trailing comma skips empty token",
+			input: "eth0, ",
+			expected: map[string]struct{}{
+				"eth0": {},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -241,6 +253,42 @@ func TestShouldInclude(t *testing.T) {
 			includeNics: nil,
 			excludeNics: map[string]struct{}{
 				"tun*": {},
+			},
+			expected: false,
+		},
+		{
+			name:        "proxmox bridge excluded by default",
+			nicName:     "vmbr0",
+			includeNics: nil,
+			excludeNics: nil,
+			expected:    false,
+		},
+		{
+			name:    "proxmox bridge allowed when explicitly included",
+			nicName: "vmbr0",
+			includeNics: map[string]struct{}{
+				"vmbr0": {},
+			},
+			excludeNics: nil,
+			expected:    true,
+		},
+		{
+			name:    "openwrt bridge allowed via explicit wildcard",
+			nicName: "br-lan",
+			includeNics: map[string]struct{}{
+				"br-*": {},
+			},
+			excludeNics: nil,
+			expected:    true,
+		},
+		{
+			name:    "explicit exclude takes precedence over include",
+			nicName: "eth1",
+			includeNics: map[string]struct{}{
+				"eth*": {},
+			},
+			excludeNics: map[string]struct{}{
+				"eth1": {},
 			},
 			expected: false,
 		},

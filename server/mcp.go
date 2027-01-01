@@ -10,13 +10,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	pkg_flags "github.com/nuomiiiii/lite-agent/cmd/flags"
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 	"github.com/nuomiiiii/lite-agent/terminal"
 )
 
-const mcpOutputLimit = 16 << 20
+const (
+	mcpOutputLimit        = 16 << 20
+	maxConcurrentMCPExecs = 8
+)
+
+var mcpExecSem = make(chan struct{}, maxConcurrentMCPExecs)
 
 type mcpRun struct {
 	cancel  context.CancelFunc
@@ -108,6 +114,13 @@ func executeMCPExec(params v2.MCPExecParams) {
 	if rejectMCPRun(taskID, params.LeaseID) {
 		return
 	}
+	select {
+	case mcpExecSem <- struct{}{}:
+		defer func() { <-mcpExecSem }()
+	default:
+		finishTask(taskID, "too many concurrent MCP exec tasks", -1)
+		return
+	}
 	deadline := parseMCPDeadline(params.OperationDeadline, params.ExpiresAt)
 	timeout := 5 * time.Minute
 	if !deadline.IsZero() {
@@ -124,10 +137,22 @@ func executeMCPExec(params v2.MCPExecParams) {
 		cancel()
 		unregisterMCPRun(taskID)
 	}()
+	if ctx.Err() != nil {
+		if mcpRunExpired(taskID) || mcpLeaseRevoked(params.LeaseID) {
+			finishTask(taskID, "MCP execution lease has expired", 124)
+			return
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			finishTask(taskID, "MCP execution deadline exceeded", 124)
+			return
+		}
+		finishTask(taskID, "cancelled", 130)
+		return
+	}
 
 	result, exitCode := runMCPCommand(ctx, params.Command, params.Cwd)
 	if errors.Is(ctx.Err(), context.Canceled) {
-		if mcpRunExpired(taskID) {
+		if mcpRunExpired(taskID) || mcpLeaseRevoked(params.LeaseID) {
 			finishTask(taskID, "MCP execution lease has expired", 124)
 			return
 		}
@@ -183,6 +208,13 @@ func executeMCPFile(params v2.MCPFileParams) {
 	if rejectMCPRun(taskID, params.LeaseID) {
 		return
 	}
+	select {
+	case mcpExecSem <- struct{}{}:
+		defer func() { <-mcpExecSem }()
+	default:
+		finishTask(taskID, "too many concurrent MCP exec tasks", -1)
+		return
+	}
 	deadline := parseMCPDeadline(params.OperationDeadline, params.ExpiresAt)
 	timeout := 45 * time.Second
 	if !deadline.IsZero() {
@@ -199,17 +231,11 @@ func executeMCPFile(params v2.MCPFileParams) {
 		cancel()
 		unregisterMCPRun(taskID)
 	}()
-	result, err := terminal.ExecuteMCPFileForLease(ctx, params.LeaseID, payload)
-	if errors.Is(ctx.Err(), context.Canceled) {
-		if mcpRunExpired(taskID) {
-			finishTask(taskID, "MCP execution lease has expired", 124)
-			return
-		}
-		finishTask(taskID, "cancelled", 130)
+	if finishMCPFileCtxErr(taskID, params.LeaseID, ctx.Err()) {
 		return
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		finishTask(taskID, "MCP file deadline exceeded", 124)
+	result, err := terminal.ExecuteMCPFileForLease(ctx, params.LeaseID, payload)
+	if finishMCPFileCtxErr(taskID, params.LeaseID, ctx.Err()) {
 		return
 	}
 	if err != nil {
@@ -222,6 +248,26 @@ func executeMCPFile(params v2.MCPFileParams) {
 		return
 	}
 	finishTask(taskID, string(encoded), 0)
+}
+
+func finishMCPFileCtxErr(taskID, leaseID string, ctxErr error) bool {
+	if ctxErr == nil {
+		return false
+	}
+	if errors.Is(ctxErr, context.Canceled) {
+		if mcpRunExpired(taskID) || mcpLeaseRevoked(leaseID) {
+			finishTask(taskID, "MCP execution lease has expired", 124)
+			return true
+		}
+		finishTask(taskID, "cancelled", 130)
+		return true
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		finishTask(taskID, "MCP file deadline exceeded", 124)
+		return true
+	}
+	finishTask(taskID, ctxErr.Error(), -1)
+	return true
 }
 
 func cancelMCPOperation(operationID string) bool {
@@ -387,51 +433,88 @@ func expireMCPLease(leaseID string) {
 }
 
 func runMCPCommand(ctx context.Context, command, cwd string) (string, int) {
+	return runManagedCommand(ctx, command, cwd, mcpOutputLimit, "")
+}
+
+func runManagedCommand(ctx context.Context, command, cwd string, outputLimit int, timeoutMessage string) (string, int) {
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			if timeoutMessage != "" {
+				return timeoutMessage, 124
+			}
+			return ctx.Err().Error(), 124
+		}
+		return "cancelled", 130
+	}
 	cmd, cleanup, err := buildTaskCommand(command)
 	if err != nil {
 		return err.Error(), -1
 	}
 	defer cleanup()
 	if trimmed := strings.TrimSpace(cwd); trimmed != "" {
-		cmd.Dir = trimmed
+		validDir, dirErr := terminal.ValidateCommandWorkingDir(trimmed)
+		if dirErr != nil {
+			return dirErr.Error(), -1
+		}
+		cmd.Dir = validDir
 	}
 	setMCPSysProcAttr(cmd)
 
-	stdout := newLimitedWriter(mcpOutputLimit)
-	stderr := newLimitedWriter(mcpOutputLimit)
+	stdout := newLimitedWriter(outputLimit)
+	stderr := newLimitedWriter(outputLimit)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return err.Error(), -1
 	}
+	killTree, closeJob := startMCPProcessJob(cmd)
+	defer closeJob()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	var waitErr error
+	ctxEnded := false
 	select {
 	case <-ctx.Done():
-		killMCPProcess(cmd)
-		waitErr = <-done
+		ctxEnded = true
+		killTree()
+		select {
+		case waitErr = <-done:
+		case <-time.After(5 * time.Second):
+			waitErr = ctx.Err()
+		}
 		if ctx.Err() != nil && waitErr == nil {
 			waitErr = ctx.Err()
 		}
 	case waitErr = <-done:
 	}
 
-	result := decodeCommandOutput(stdout.bytes())
-	if stderr.len() > 0 {
-		result = appendErrorResult(result, decodeCommandOutput(stderr.bytes()))
-	}
-	result = strings.ReplaceAll(result, "\r\n", "\n")
+	result := formatManagedCommandOutput(stdout, stderr, outputLimit)
 	exitCode := 0
-	if waitErr != nil {
-		if exitError, ok := waitErr.(*exec.ExitError); ok {
-			exitCode = exitError.ExitCode()
-		} else if errors.Is(waitErr, context.Canceled) {
+	if ctxErr := ctx.Err(); ctxErr != nil && (ctxEnded || waitErr != nil) {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			exitCode = 124
+			msg := timeoutMessage
+			if msg == "" {
+				msg = ctxErr.Error()
+			}
+			result = appendErrorResult(result, msg)
+		} else {
+			exitCode = 130
+			result = appendErrorResult(result, "cancelled")
+		}
+	} else if waitErr != nil {
+		if errors.Is(waitErr, context.Canceled) {
 			exitCode = 130
 			result = appendErrorResult(result, "cancelled")
 		} else if errors.Is(waitErr, context.DeadlineExceeded) {
 			exitCode = 124
-			result = appendErrorResult(result, waitErr.Error())
+			msg := timeoutMessage
+			if msg == "" {
+				msg = waitErr.Error()
+			}
+			result = appendErrorResult(result, msg)
+		} else if exitError, ok := waitErr.(*exec.ExitError); ok {
+			exitCode = exitError.ExitCode()
 		} else {
 			result = appendErrorResult(result, waitErr.Error())
 			exitCode = -1
@@ -440,7 +523,28 @@ func runMCPCommand(ctx context.Context, command, cwd string) (string, int) {
 	return result, exitCode
 }
 
+func formatManagedCommandOutput(stdout, stderr *limitedWriter, outputLimit int) string {
+	result, truncated := stdout.decodedString()
+	if stderr != nil && stderr.len() > 0 {
+		stderrText, stderrTruncated := stderr.decodedString()
+		if stderrTruncated {
+			truncated = true
+		}
+		result = appendErrorResult(result, stderrText)
+	}
+	result = strings.ReplaceAll(result, "\r\n", "\n")
+	if outputLimit > 0 && len(result) > outputLimit {
+		result = string(trimIncompleteUTF8Suffix([]byte(result[:outputLimit])))
+		truncated = true
+	}
+	if truncated {
+		result += "\n[truncated]"
+	}
+	return result
+}
+
 type limitedWriter struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
@@ -451,6 +555,8 @@ func newLimitedWriter(limit int) *limitedWriter {
 }
 
 func (writer *limitedWriter) Write(p []byte) (int, error) {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
 	if writer.limit <= 0 {
 		return len(p), nil
 	}
@@ -467,19 +573,108 @@ func (writer *limitedWriter) Write(p []byte) (int, error) {
 	return writer.buf.Write(p)
 }
 
-func (writer *limitedWriter) bytes() []byte {
-	raw := writer.buf.Bytes()
-	if !writer.truncated {
-		return raw
+func isIncompleteUTF8Sequence(tail []byte) bool {
+	switch len(tail) {
+	case 1:
+		b0 := tail[0]
+		return b0 >= 0xC2 && b0 <= 0xF4
+	case 2:
+		b0, b1 := tail[0], tail[1]
+		switch {
+		case b0 == 0xE0:
+			return b1 >= 0xA0 && b1 <= 0xBF
+		case b0 == 0xED:
+			return b1 >= 0x80 && b1 <= 0x9F
+		case (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF):
+			return b1 >= 0x80 && b1 <= 0xBF
+		case b0 == 0xF0:
+			return b1 >= 0x90 && b1 <= 0xBF
+		case b0 >= 0xF1 && b0 <= 0xF3:
+			return b1 >= 0x80 && b1 <= 0xBF
+		case b0 == 0xF4:
+			return b1 >= 0x80 && b1 <= 0x8F
+		default:
+			return false
+		}
+	case 3:
+		b0, b1, b2 := tail[0], tail[1], tail[2]
+		if b2 < 0x80 || b2 > 0xBF {
+			return false
+		}
+		switch {
+		case b0 == 0xF0:
+			return b1 >= 0x90 && b1 <= 0xBF
+		case b0 >= 0xF1 && b0 <= 0xF3:
+			return b1 >= 0x80 && b1 <= 0xBF
+		case b0 == 0xF4:
+			return b1 >= 0x80 && b1 <= 0x8F
+		default:
+			return false
+		}
+	default:
+		return false
 	}
-	trimmed := append([]byte(nil), raw...)
-	for len(trimmed) > 0 && trimmed[len(trimmed)-1]&0xc0 == 0x80 {
-		trimmed = trimmed[:len(trimmed)-1]
+}
+
+func trimIncompleteUTF8Suffix(b []byte) []byte {
+	if utf8.Valid(b) {
+		return b
 	}
-	return append(trimmed, []byte("\n[truncated]")...)
+	// Trim at most 3 trailing bytes of a split UTF-8 rune, and only when the
+	// trailing bytes form a genuine incomplete UTF-8 prefix following valid
+	// UTF-8 so complete GBK/GB18030 characters are never dropped.
+	for drop := 1; drop <= 3 && drop <= len(b); drop++ {
+		tail := b[len(b)-drop:]
+		if isIncompleteUTF8Sequence(tail) && utf8.Valid(b[:len(b)-drop]) {
+			return b[:len(b)-drop]
+		}
+	}
+	return b
+}
+
+func (writer *limitedWriter) snapshot() ([]byte, bool) {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	return append([]byte(nil), writer.buf.Bytes()...), writer.truncated
+}
+
+func trimTruncatedUTF16LE(raw []byte) ([]byte, bool) {
+	even := raw
+	if len(even)%2 == 1 {
+		even = even[:len(even)-1]
+	}
+	if len(even) >= 6 && looksLikeUTF16LE(even) {
+		return even, true
+	}
+	if len(even) >= 8 {
+		last := uint16(even[len(even)-2]) | uint16(even[len(even)-1])<<8
+		if last >= 0xD800 && last <= 0xDBFF && looksLikeUTF16LE(even[:len(even)-2]) {
+			return even[:len(even)-2], true
+		}
+	}
+	return raw, false
+}
+
+func (writer *limitedWriter) decodedString() (string, bool) {
+	raw, truncated := writer.snapshot()
+	if !truncated {
+		return decodeCommandOutput(raw), false
+	}
+	if trimmed, ok := trimTruncatedUTF16LE(raw); ok {
+		raw = trimmed
+	} else if !utf8.Valid(raw) {
+		if trimmed := trimIncompleteUTF8Suffix(raw); utf8.Valid(trimmed) {
+			raw = trimmed
+		}
+	}
+	decoded := decodeCommandOutput(raw)
+	decoded = strings.TrimRight(decoded, string(utf8.RuneError))
+	return decoded, true
 }
 
 func (writer *limitedWriter) len() int {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
 	return writer.buf.Len()
 }
 

@@ -10,9 +10,8 @@ COPY Lite-agent-${TARGETOS}-${TARGETARCH} /app/Lite-agent
 
 RUN chmod +x /app/Lite-agent
 
-# New marker is Lite-agent. Keep the komari-agent marker so upgraded
-# containers still skip binary self-update.
-RUN touch /.lite-agent-container /.komari-agent-container
+# Marker file so the agent skips binary self-update inside containers.
+RUN touch /.lite-agent-container
 
 ENTRYPOINT ["/app/Lite-agent"]
 # 运行时请指定参数

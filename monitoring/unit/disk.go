@@ -1,9 +1,17 @@
 package monitoring
 
 import (
+	"context"
 	"fmt"
+	"math"
+	"os/exec"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
+	pkg_flags "github.com/nuomiiiii/lite-agent/cmd/flags"
 	"github.com/nuomiiiii/lite-agent/runtimeconfig"
 	"github.com/shirou/gopsutil/v4/disk"
 )
@@ -117,6 +125,9 @@ func Disk() DiskInfo {
 			if mountpoint == "" {
 				continue
 			}
+			if runtime.GOOS == "windows" && ValidateWindowsMountpoint(mountpoint) != nil {
+				continue
+			}
 			u, err := disk.Usage(mountpoint)
 			if err != nil {
 				continue
@@ -125,13 +136,21 @@ func Disk() DiskInfo {
 			diskinfo.Total += total
 			diskinfo.Used += used
 		}
+		applyDiskOverrides(&diskinfo)
 		return diskinfo
 	}
 
+	zfsPoolTotals := readConfiguredZFSPools(pkg_flags.GlobalConfig.ZFSPools)
 	deviceMap := make(map[string]*diskDevice)
 	for _, part := range usage {
 		if !isPhysicalDisk(part) {
 			continue
+		}
+		deviceID := normalizeDiskDeviceID(part.Device, part.Fstype, runtime.GOOS)
+		if strings.EqualFold(part.Fstype, "zfs") && len(zfsPoolTotals) > 0 {
+			if _, handled := zfsPoolTotals[deviceID]; handled {
+				continue
+			}
 		}
 		u, err := disk.Usage(part.Mountpoint)
 		if err != nil {
@@ -140,13 +159,6 @@ func Disk() DiskInfo {
 		total, used, subvol, quota := probe.apply(part.Mountpoint, u.Total, u.Used)
 		sample := countedDisk{total: total, used: used, subvol: subvol, quota: quota}
 
-		deviceID := part.Device
-		// ZFS去重: 基于 pool 名称 (例如 pool/dataset -> pool)
-		if strings.ToLower(part.Fstype) == "zfs" {
-			if idx := strings.Index(deviceID, "/"); idx != -1 {
-				deviceID = deviceID[:idx]
-			}
-		}
 		dev := deviceMap[deviceID]
 		if dev == nil {
 			dev = newDiskDevice()
@@ -159,7 +171,184 @@ func Disk() DiskInfo {
 		diskinfo.Total += total
 		diskinfo.Used += used
 	}
+	for _, pool := range zfsPoolTotals {
+		diskinfo.Total += pool.Total
+		diskinfo.Used += pool.Used
+	}
+	applyDiskOverrides(&diskinfo)
 	return diskinfo
+}
+
+// normalizeDiskDeviceID normalizes device identifiers so multiple volumes sharing
+// the same storage pool or container are counted once (ZFS pools and macOS APFS containers).
+func normalizeDiskDeviceID(device, fstype, goos string) string {
+	lowerFS := strings.ToLower(strings.TrimSpace(fstype))
+	if lowerFS == "zfs" {
+		if idx := strings.Index(device, "/"); idx != -1 {
+			return device[:idx]
+		}
+		return device
+	}
+	if goos == "darwin" && lowerFS == "apfs" {
+		return apfsContainerKey(device)
+	}
+	return device
+}
+
+// apfsContainerKey maps macOS APFS volume nodes like /dev/disk3s1s1 or /dev/disk3s5
+// to their parent container /dev/disk3 so all volumes in one APFS container share one total.
+func apfsContainerKey(device string) string {
+	const prefix = "/dev/disk"
+	if !strings.HasPrefix(device, prefix) {
+		return device
+	}
+	rest := device[len(prefix):]
+	i := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	if i == 0 || i >= len(rest) || rest[i] != 's' {
+		return device
+	}
+	return prefix + rest[:i]
+}
+
+const (
+	zfsCommandTimeout = 5 * time.Second
+	zfsPoolCacheTTL   = 20 * time.Second
+)
+
+var (
+	zfsPoolCacheMu    sync.Mutex
+	zfsPoolCacheKey   string
+	zfsPoolCacheAt    time.Time
+	zfsPoolCacheValue map[string]DiskInfo
+)
+
+func isValidZFSPoolName(pool string) bool {
+	if len(pool) == 0 || len(pool) > 255 {
+		return false
+	}
+	first := pool[0]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+		return false
+	}
+	for i := 1; i < len(pool); i++ {
+		c := pool[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func readConfiguredZFSPools(poolsCSV string) map[string]DiskInfo {
+	poolsCSV = strings.TrimSpace(poolsCSV)
+	if poolsCSV == "" {
+		return nil
+	}
+	zfsPoolCacheMu.Lock()
+	if zfsPoolCacheKey == poolsCSV && !zfsPoolCacheAt.IsZero() && time.Since(zfsPoolCacheAt) < zfsPoolCacheTTL {
+		cached := make(map[string]DiskInfo, len(zfsPoolCacheValue))
+		for k, v := range zfsPoolCacheValue {
+			cached[k] = v
+		}
+		zfsPoolCacheMu.Unlock()
+		return cached
+	}
+	zfsPoolCacheMu.Unlock()
+
+	out := make(map[string]DiskInfo)
+	for _, raw := range strings.Split(poolsCSV, ",") {
+		pool := strings.TrimSpace(raw)
+		if !isValidZFSPoolName(pool) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), zfsCommandTimeout)
+		cmd := exec.CommandContext(ctx, "zpool", "list", "-Hp", "-o", "size,alloc", pool)
+		rawOut, err := cmd.Output()
+		cancel()
+		if err != nil {
+			continue
+		}
+		fields := strings.Fields(string(rawOut))
+		if len(fields) < 2 {
+			continue
+		}
+		size, err1 := strconv.ParseUint(fields[0], 10, 64)
+		alloc, err2 := strconv.ParseUint(fields[1], 10, 64)
+		if err1 == nil && err2 == nil && size > 0 {
+			out[pool] = DiskInfo{Total: size, Used: alloc}
+		}
+	}
+
+	zfsPoolCacheMu.Lock()
+	zfsPoolCacheKey = poolsCSV
+	zfsPoolCacheAt = time.Now()
+	zfsPoolCacheValue = make(map[string]DiskInfo, len(out))
+	for k, v := range out {
+		zfsPoolCacheValue[k] = v
+	}
+	zfsPoolCacheMu.Unlock()
+	return out
+}
+
+func applyDiskOverrides(info *DiskInfo) {
+	if total, ok := parseByteSize(pkg_flags.GlobalConfig.DiskTotal); ok && total > 0 {
+		info.Total = total
+		if info.Used > total {
+			info.Used = total
+		}
+	}
+}
+
+// IsValidByteSize reports whether raw parses to a positive byte count.
+func IsValidByteSize(raw string) bool {
+	total, ok := parseByteSize(raw)
+	return ok && total > 0
+}
+
+// parseByteSize parses byte counts with optional binary/decimal suffixes (K, M, G, T, P, KiB, GiB, etc.).
+func parseByteSize(raw string) (uint64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	upper := strings.ToUpper(s)
+	split := 0
+	for split < len(upper) && ((upper[split] >= '0' && upper[split] <= '9') || upper[split] == '.') {
+		split++
+	}
+	if split == 0 {
+		return 0, false
+	}
+	num, err := strconv.ParseFloat(upper[:split], 64)
+	if err != nil || math.IsNaN(num) || math.IsInf(num, 0) || num <= 0 {
+		return 0, false
+	}
+	unit := strings.TrimSpace(upper[split:])
+	var mult float64
+	switch unit {
+	case "", "B":
+		mult = 1
+	case "K", "KB", "KIB":
+		mult = 1024
+	case "M", "MB", "MIB":
+		mult = 1024 * 1024
+	case "G", "GB", "GIB":
+		mult = 1024 * 1024 * 1024
+	case "T", "TB", "TIB":
+		mult = 1024 * 1024 * 1024 * 1024
+	case "P", "PB", "PIB":
+		mult = 1024 * 1024 * 1024 * 1024 * 1024
+	default:
+		return 0, false
+	}
+	product := num * mult
+	if math.IsNaN(product) || math.IsInf(product, 0) || product < 1 || product >= float64(math.MaxUint64) {
+		return 0, false
+	}
+	return uint64(product), true
 }
 
 // isPhysicalDisk 判断分区是否为物理磁盘
@@ -264,13 +453,7 @@ func DiskList() ([]string, error) {
 		deviceMap := make(map[string]disk.PartitionStat)
 		for _, part := range usage {
 			if isPhysicalDisk(part) {
-				deviceID := part.Device
-				// ZFS去重: 基于 pool 名称
-				if strings.ToLower(part.Fstype) == "zfs" {
-					if idx := strings.Index(deviceID, "/"); idx != -1 {
-						deviceID = deviceID[:idx]
-					}
-				}
+				deviceID := normalizeDiskDeviceID(part.Device, part.Fstype, runtime.GOOS)
 
 				if existing, ok := deviceMap[deviceID]; ok {
 					// 优先保留路径更短的挂载点 (e.g., /volume1 优于 /volume1/@appdata/...)

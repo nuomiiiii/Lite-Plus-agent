@@ -4,9 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+const maxRemoteSessions = 16
+
+var remoteSessionSem = make(chan struct{}, maxRemoteSessions)
 
 type remoteWriter struct {
 	mu   sync.Mutex
@@ -29,14 +34,21 @@ func (writer *remoteWriter) writeBinary(data []byte) error {
 	return writer.writeMessage(websocket.BinaryMessage, data)
 }
 
-func StartRemoteSession(conn *websocket.Conn) {
+func StartRemoteSessionWithDir(conn *websocket.Conn, startDir string) {
 	writer := &remoteWriter{conn: conn}
 	attachRemotePingHandler(conn)
 	if !remoteControlEnabled() {
 		_ = writer.writeJSON(map[string]any{"type": "remote.error", "message": "Remote control is disabled on this agent"})
 		return
 	}
-	impl, err := newTerminalImpl()
+	select {
+	case remoteSessionSem <- struct{}{}:
+		defer func() { <-remoteSessionSem }()
+	default:
+		_ = writer.writeJSON(map[string]any{"type": "remote.error", "message": "Too many concurrent remote sessions"})
+		return
+	}
+	impl, err := newTerminalImplWithDir(startDir)
 	if err != nil {
 		_ = writer.writeJSON(map[string]any{"type": "remote.error", "message": fmt.Sprintf("Failed to start terminal: %v", err)})
 		return
@@ -58,8 +70,10 @@ func StartRemoteSession(conn *websocket.Conn) {
 		"home":          userHomeDirectory(),
 		"separator":     pathSeparator(),
 		"file_transfer": fileTransferVersion,
+		"shell_family":  impl.shellFamily,
 	})
 
+	startRemoteKeepalivePing(conn, done)
 	go handleRemoteTerminalOutput(impl.term, output, errCh, done)
 	go writeRemoteTerminalOutput(writer, output, errCh, done)
 	go func() {
@@ -69,6 +83,7 @@ func StartRemoteSession(conn *websocket.Conn) {
 				errCh <- err
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(remoteReadTimeout))
 			switch messageType {
 			case websocket.BinaryMessage:
 				if manager.enqueueFileFrame(payload) {

@@ -308,6 +308,69 @@ func TestCapacityPrefersDroppingAckedFinished(t *testing.T) {
 	}
 }
 
+func TestPathForConfigResolvesExecutableSymlink(t *testing.T) {
+	base := t.TempDir()
+	cfgPath := filepath.Join(base, "custom", "config.json")
+	if got, want := PathForConfig(cfgPath), filepath.Join(base, "custom", defaultFileName); got != want {
+		t.Fatalf("PathForConfig(configFile) = %q, want %q", got, want)
+	}
+
+	realDir := filepath.Join(base, "real")
+	linkDir := filepath.Join(base, "link")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(linkDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realExe := filepath.Join(realDir, "Lite-agent")
+	if err := os.WriteFile(realExe, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkExe := filepath.Join(linkDir, "Lite-agent")
+
+	t.Run("uses evalSymlinks result and falls back on error", func(t *testing.T) {
+		origExe, origEval := osExecutable, evalSymlinks
+		t.Cleanup(func() {
+			osExecutable = origExe
+			evalSymlinks = origEval
+		})
+		osExecutable = func() (string, error) { return linkExe, nil }
+		evalSymlinks = func(p string) (string, error) {
+			if p != linkExe {
+				t.Fatalf("evalSymlinks called with %q, want %q", p, linkExe)
+			}
+			return realExe, nil
+		}
+		if got, want := PathForConfig(""), filepath.Join(realDir, defaultFileName); got != want {
+			t.Fatalf("PathForConfig(\"\") = %q, want %q", got, want)
+		}
+
+		evalSymlinks = func(string) (string, error) { return "", errors.New("broken link") }
+		if got, want := PathForConfig(""), filepath.Join(linkDir, defaultFileName); got != want {
+			t.Fatalf("PathForConfig(\"\") fallback = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("real os symlink", func(t *testing.T) {
+		if err := os.Symlink(realExe, linkExe); err != nil {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		origExe := osExecutable
+		osExecutable = func() (string, error) { return linkExe, nil }
+		t.Cleanup(func() { osExecutable = origExe })
+
+		resolvedRealDir, err := filepath.EvalSymlinks(realDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := filepath.Join(resolvedRealDir, defaultFileName)
+		if got := PathForConfig(""); got != want {
+			t.Fatalf("PathForConfig(\"\") = %q, want %q", got, want)
+		}
+	})
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

@@ -7,16 +7,17 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/creack/pty"
 )
 
-// newTerminalImpl 创建一个新的终端实例。
+// newTerminalImplWithDir 创建一个新的终端实例。
 // 从 /etc/passwd 查找默认 shell；sh、dash、ash 会改用已安装的 zsh 或 bash。
 // 支持 -i 的 shell 在打印 motd 后以交互模式启动。bash、zsh 还会加载系统的参数补全。pty 失败时回退为无参数 shell。
-func newTerminalImpl() (*terminalImpl, error) {
+func newTerminalImplWithDir(startDir string) (*terminalImpl, error) {
 	passwdShell := ""
 	userHomeDir, err := os.UserHomeDir()
 	if err == nil {
@@ -51,13 +52,13 @@ func newTerminalImpl() (*terminalImpl, error) {
 	}
 
 	cmd := buildMotdShellCommand(shell)
-	prepareTerminalCommand(cmd)
+	prepareTerminalCommand(cmd, startDir)
 
 	tty, err := pty.Start(cmd)
 	if err != nil {
-		// pty 失败时直接启动 shell，不带 -i。
+		// pty 失败时直接启动 shell，不带 -i，且回退到默认目录避免失效的 startDir 导致二次失败。
 		cmd = exec.Command(shell)
-		prepareTerminalCommand(cmd)
+		prepareTerminalCommand(cmd, "")
 		tty, err = pty.Start(cmd)
 		if err != nil {
 			return nil, fmt.Errorf("failed to start pty with argv0 prelude and plain shell: %v", err)
@@ -72,16 +73,26 @@ func newTerminalImpl() (*terminalImpl, error) {
 			tty: tty,
 			cmd: cmd,
 		},
+		shellFamily: unixShellFamily(shell),
 	}, nil
 }
 
-func prepareTerminalCommand(cmd *exec.Cmd) {
-	cmd.Dir = terminalWorkingDirectory()
+func prepareTerminalCommand(cmd *exec.Cmd, startDir string) {
+	cmd.Dir = resolveTerminalWorkingDirectory(startDir)
 	cmd.Env = append(os.Environ(),
 		"TERM=xterm-256color",
 		"LANG=C.UTF-8",
 		"LC_ALL=C.UTF-8",
 	)
+}
+
+func resolveTerminalWorkingDirectory(startDir string) string {
+	if cleaned, err := ValidateCommandWorkingDir(startDir); err == nil && cleaned != "" {
+		if info, statErr := os.Stat(cleaned); statErr == nil && info.IsDir() {
+			return cleaned
+		}
+	}
+	return terminalWorkingDirectory()
 }
 
 func terminalWorkingDirectory() string {
@@ -97,12 +108,22 @@ func terminalWorkingDirectory() string {
 
 // unixTerminal 实现了 Unix 系统下的终端接口。
 type unixTerminal struct {
-	tty *os.File  // 伪终端设备文件
-	cmd *exec.Cmd // 启动的 shell 进程命令
+	tty       *os.File // 伪终端设备文件
+	cmd       *exec.Cmd // 启动的 shell 进程命令
+	closeOnce sync.Once
+}
+
+func (t *unixTerminal) closeTTY() {
+	t.closeOnce.Do(func() {
+		if t.tty != nil {
+			_ = t.tty.Close()
+		}
+	})
 }
 
 // Close 关闭终端，并尝试优雅地终止 shell 进程及其子进程。
 func (t *unixTerminal) Close() error {
+	defer t.closeTTY()
 	if t.cmd == nil || t.cmd.Process == nil {
 		return fmt.Errorf("terminal process is already nil or not started")
 	}

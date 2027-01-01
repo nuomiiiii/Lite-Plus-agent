@@ -1,16 +1,20 @@
 package update
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nuomiiiii/lite-agent/cmd/flags"
+	flags_pkg "github.com/nuomiiiii/lite-agent/cmd/flags"
 	"github.com/nuomiiiii/lite-agent/remotecontrol"
-	"github.com/rhysd/go-github-selfupdate/selfupdate"
 )
 
 func TestDefaultUpdateRepo(t *testing.T) {
@@ -131,6 +135,8 @@ func TestNeedUpdate(t *testing.T) {
 		{"2.3.10.1+abc1234", "2.3.10.1", false},
 		{"2.3.10.1", "2.4.0.0", true},
 		{"2.4.0.0+abc1234", "2.4.0.0", false},
+		{"2.4.0.0", "2.4.1.0", true},
+		{"2.4.1.0+abc1234", "2.4.1.0", false},
 	}
 
 	for _, tt := range tests {
@@ -194,7 +200,7 @@ func TestExpectedAssetName(t *testing.T) {
 
 func TestFindReleaseAssetUsesLiteAgentName(t *testing.T) {
 	release := testRelease("2.3.0.0", false, false, time.Now(), "Lite-agent-linux-amd64")
-	asset, ok := findReleaseAsset(release, expectedAssetNames("linux", "amd64")...)
+	asset, ok := findReleaseAsset(release, expectedAssetName("linux", "amd64"))
 	if !ok {
 		t.Fatal("findReleaseAsset() found no candidate")
 	}
@@ -205,7 +211,7 @@ func TestFindReleaseAssetUsesLiteAgentName(t *testing.T) {
 
 func TestFindReleaseAssetIgnoresKomariAgentName(t *testing.T) {
 	release := testRelease("2.3.0.0", false, false, time.Now(), "komari-agent-linux-amd64")
-	if _, ok := findReleaseAsset(release, expectedAssetNames("linux", "amd64")...); ok {
+	if _, ok := findReleaseAsset(release, expectedAssetName("linux", "amd64")); ok {
 		t.Fatal("findReleaseAsset() should not accept komari-agent assets")
 	}
 }
@@ -417,7 +423,7 @@ func TestReplaceAgentBinaryPersistsRemoteControlBeforeUpdate(t *testing.T) {
 	flags_pkg.GlobalConfig.RemoteControlEnabled = true
 	updated := false
 	persistRemoteControlState = persistRemoteControlBeforeReplace
-	updateBinaryTo = func(*selfupdate.Updater, *selfupdate.Release, string) error {
+	updateBinaryTo = func(*releaseDownloadTarget, string) error {
 		enabled, ok, err := remotecontrol.Read(remotecontrol.PathForExecutable(exe))
 		if err != nil || !ok || !enabled {
 			t.Errorf("state before replace enabled=%t ok=%t err=%v", enabled, ok, err)
@@ -425,7 +431,7 @@ func TestReplaceAgentBinaryPersistsRemoteControlBeforeUpdate(t *testing.T) {
 		updated = true
 		return nil
 	}
-	if err := replaceAgentBinary(nil, &selfupdate.Release{}, exe); err != nil {
+	if err := replaceAgentBinary(&releaseDownloadTarget{}, exe); err != nil {
 		t.Fatal(err)
 	}
 	if !updated {
@@ -442,14 +448,197 @@ func TestReplaceAgentBinarySkipsUpdateWhenPersistFails(t *testing.T) {
 	})
 	persistRemoteControlState = func(string) error { return errors.New("persist failed") }
 	updated := false
-	updateBinaryTo = func(*selfupdate.Updater, *selfupdate.Release, string) error {
+	updateBinaryTo = func(*releaseDownloadTarget, string) error {
 		updated = true
 		return nil
 	}
-	if err := replaceAgentBinary(nil, &selfupdate.Release{}, "Lite-agent"); err == nil {
+	if err := replaceAgentBinary(&releaseDownloadTarget{}, "Lite-agent"); err == nil {
 		t.Fatal("expected persist failure")
 	}
 	if updated {
 		t.Fatal("binary must not be replaced when remote-control state cannot be persisted")
+	}
+}
+
+func testExecutablePayload() []byte {
+	switch runtime.GOOS {
+	case "windows":
+		return append([]byte{'M', 'Z'}, []byte("new-lite-agent-binary-content")...)
+	case "linux":
+		return append([]byte{0x7f, 'E', 'L', 'F'}, []byte("new-lite-agent-binary-content")...)
+	case "darwin":
+		return append([]byte{0xcf, 0xfa, 0xed, 0xfe}, []byte("new-lite-agent-binary-content")...)
+	default:
+		return []byte("new-lite-agent-binary-content")
+	}
+}
+
+func TestDownloadAndReplaceBinary(t *testing.T) {
+	payload := testExecutablePayload()
+	sum := sha256.Sum256(payload)
+	payloadSHA := hex.EncodeToString(sum[:])
+
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/SHA256SUMS" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(payloadSHA + "  Lite-agent.exe\n"))
+			return
+		}
+		if r.URL.Path == "/bad-magic" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html>error page</html>"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	// Untrusted hosts, user-controlled githubusercontent subdomains, and non-repo GitHub paths must be rejected.
+	for _, bad := range []string{
+		"https://evil.example/Lite-agent",
+		"https://raw.githubusercontent.com/attacker/repo/main/Lite-agent",
+		"https://gist.githubusercontent.com/attacker/123/raw/Lite-agent",
+		"https://github.com/attacker/evil/releases/download/v1.0.0/Lite-agent",
+	} {
+		if _, err := validateReleaseAssetURL(bad); err == nil {
+			t.Fatalf("expected untrusted release URL %q to be rejected", bad)
+		}
+	}
+	for _, good := range []string{
+		"https://objects.githubusercontent.com/github-production-release-asset/Lite-agent",
+		"https://release-assets.githubusercontent.com/github-production-release-asset/Lite-agent",
+		"https://github.com/nuomiiiii/Lite-agent/releases/download/2.5.0.0/Lite-agent-linux-amd64",
+	} {
+		if _, err := validateReleaseAssetURL(good); err != nil {
+			t.Fatalf("expected official release URL %q to be allowed: %v", good, err)
+		}
+	}
+	// Strict TLS must remain enabled for self-update even if --ignore-unsafe-cert is set.
+	prevIgnoreCert := flags_pkg.GlobalConfig.IgnoreUnsafeCert
+	flags_pkg.GlobalConfig.IgnoreUnsafeCert = true
+	strictClient := newUpdateHTTPClient(5 * time.Second)
+	flags_pkg.GlobalConfig.IgnoreUnsafeCert = prevIgnoreCert
+	if tr, ok := strictClient.Transport.(*http.Transport); !ok || tr.TLSClientConfig == nil || tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("self-update HTTP client must not inherit InsecureSkipVerify from --ignore-unsafe-cert")
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "Lite-agent.exe")
+	if err := os.WriteFile(target, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := downloadAndReplaceBinary(&releaseDownloadTarget{
+		TagName:        "2.5.0.0",
+		AssetURL:       srv.URL + "/Lite-agent.exe",
+		AssetByteSize:  len(payload),
+		ExpectedSHA256: payloadSHA,
+	}, target); err == nil {
+		t.Fatal("expected non-HTTPS release asset URL to be rejected")
+	}
+
+	t.Setenv("GITHUB_TOKEN", "secret-token")
+	prevClientFn := newUpdateClient
+	prevAllowInsecure := allowInsecureUpdateURLForTest
+	allowInsecureUpdateURLForTest = true
+	newUpdateClient = func(time.Duration) *http.Client { return srv.Client() }
+	t.Cleanup(func() {
+		newUpdateClient = prevClientFn
+		allowInsecureUpdateURLForTest = prevAllowInsecure
+	})
+
+	// Missing both digest and SHA256SUMS must fail closed.
+	if err := downloadAndReplaceBinary(&releaseDownloadTarget{
+		TagName:       "2.5.0.0",
+		AssetURL:      srv.URL + "/Lite-agent.exe",
+		AssetByteSize: len(payload),
+	}, target); err == nil {
+		t.Fatal("expected missing SHA-256 digest to fail closed")
+	}
+
+	// Wrong digest must fail without replacing binary.
+	if err := downloadAndReplaceBinary(&releaseDownloadTarget{
+		TagName:        "2.5.0.0",
+		AssetURL:       srv.URL + "/Lite-agent.exe",
+		AssetByteSize:  len(payload),
+		ExpectedSHA256: strings.Repeat("0", 64),
+	}, target); err == nil {
+		t.Fatal("expected mismatched SHA-256 digest to fail")
+	}
+
+	// Non-executable HTML payload must fail magic check even if SHA matches.
+	badBody := []byte("<html>error page</html>")
+	badSum := sha256.Sum256(badBody)
+	if err := downloadAndReplaceBinary(&releaseDownloadTarget{
+		TagName:        "2.5.0.0",
+		AssetURL:       srv.URL + "/bad-magic",
+		AssetByteSize:  len(badBody),
+		ExpectedSHA256: hex.EncodeToString(badSum[:]),
+	}, target); err == nil {
+		t.Fatal("expected non-executable magic payload to be rejected")
+	}
+
+	// Valid download verified via SHA256SUMS fallback succeeds.
+	err := downloadAndReplaceBinary(&releaseDownloadTarget{
+		TagName:       "2.5.0.0",
+		AssetName:     "Lite-agent.exe",
+		AssetURL:      srv.URL + "/Lite-agent.exe",
+		AssetByteSize: len(payload),
+		ChecksumURL:   srv.URL + "/SHA256SUMS",
+	}, target)
+	if err != nil {
+		t.Fatalf("downloadAndReplaceBinary: %v", err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("GITHUB_TOKEN leaked to non-GitHub host: %q", gotAuth)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("replaced binary = %q, want %q", string(got), string(payload))
+	}
+}
+
+func TestCheckAndUpdateSkipsStableAndSnapshotInContainer(t *testing.T) {
+	prevContainer := isContainerAgent
+	prevClient := newUpdateClient
+	prevUpdate := updateBinaryTo
+	prevVersion := CurrentVersion
+	t.Cleanup(func() {
+		isContainerAgent = prevContainer
+		newUpdateClient = prevClient
+		updateBinaryTo = prevUpdate
+		CurrentVersion = prevVersion
+	})
+
+	isContainerAgent = func() bool { return true }
+	newUpdateClient = func(time.Duration) *http.Client {
+		t.Fatal("container agent must not query GitHub releases")
+		return nil
+	}
+	updateBinaryTo = func(*releaseDownloadTarget, string) error {
+		t.Fatal("container agent must not replace binary")
+		return nil
+	}
+
+	CurrentVersion = "2.4.0.0"
+	if err := CheckAndUpdate(); err != nil {
+		t.Fatalf("CheckAndUpdate() in stable container = %v, want nil", err)
+	}
+	curVer, err := parseVersion(CurrentVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkAndUpdateStable(curVer); err != nil {
+		t.Fatalf("checkAndUpdateStable() in container = %v, want nil", err)
+	}
+
+	CurrentVersion = "Snapshot-2607061200"
+	if err := CheckAndUpdate(); err != nil {
+		t.Fatalf("CheckAndUpdate() in snapshot container = %v, want nil", err)
 	}
 }

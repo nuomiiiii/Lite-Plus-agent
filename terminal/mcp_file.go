@@ -91,13 +91,16 @@ func ExecuteMCPFileForLease(ctx context.Context, leaseID string, payload []byte)
 	if err := json.Unmarshal(payload, &probe); err != nil || probe.ID == "" || !isFileMessage(probe.Type) {
 		return nil, errors.New("invalid file request")
 	}
+	if probe.Type == "file.download" {
+		return nil, errors.New("streaming file.download is not supported over MCP; use file.download.begin/read/close")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	session, err := getMCPFileSessionCtx(ctx, leaseID)
+	if err != nil {
 		return nil, err
 	}
-	session := getMCPFileSession(leaseID)
 	if probe.Type == "file.upload.chunk" {
 		return executeMCPUploadChunk(ctx, session, payload, probe.ID)
 	}
@@ -221,25 +224,35 @@ func CloseMCPFileSession(leaseID string) {
 }
 
 func getMCPFileSession(leaseID string) *mcpFileSession {
+	session, _ := getMCPFileSessionCtx(nil, leaseID)
+	return session
+}
+
+func getMCPFileSessionCtx(ctx context.Context, leaseID string) (*mcpFileSession, error) {
 	leaseID = mcpFileLeaseKey(leaseID)
 	mcpFileMu.Lock()
 	defer mcpFileMu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if session := mcpFileSessions[leaseID]; session != nil {
 		session.last = time.Now()
-		return session
+		return session, nil
 	}
 	if len(mcpFileSessions) >= mcpFileSessionMax {
 		dropOldestMCPFileSessionLocked()
 	}
 	writer := &mcpFileWriter{}
 	session := &mcpFileSession{
-		manager:    newFileManager(writer),
+		manager:    newSyncFileManager(writer),
 		writer:     writer,
 		last:       time.Now(),
 		chunkSlots: make(chan struct{}, mcpFileChunkWindow),
 	}
 	mcpFileSessions[leaseID] = session
-	return session
+	return session, nil
 }
 
 func dropOldestMCPFileSessionLocked() {

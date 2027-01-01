@@ -566,11 +566,66 @@ func TestPriorHostInstallKeepsRemoteControlOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !config.RemoteControlEnabled {
-		t.Fatal("komari-agent and Lite-agent 2.3.0.2 host upgrades must keep remote control on")
+		t.Fatal("prior Lite-agent host upgrades must keep remote control on")
 	}
 	enabled, ok, err := remotecontrol.Read(path)
 	if err != nil || !ok || !enabled {
 		t.Fatalf("prior host install must persist remote-control.state enabled=%t ok=%t err=%v", enabled, ok, err)
+	}
+}
+
+func TestFreshHostInstallPersistsDisabledRemoteControlAcrossNetStaticCreation(t *testing.T) {
+	t.Setenv("AGENT_CONFIG_FILE", "")
+	t.Setenv("AGENT_REMOTE_CONTROL_ENABLED", "")
+	t.Setenv("AGENT_DISABLE_WEB_SSH", "")
+
+	execDir := t.TempDir()
+	statePath := filepath.Join(execDir, remotecontrol.StateFileName)
+	previousPath := remoteControlStatePath
+	previousHost := looksLikePriorHostInstall
+	remoteControlStatePath = func() string { return statePath }
+	looksLikePriorHostInstall = func() bool { return dirLooksLikePriorHostInstall(execDir) }
+	t.Cleanup(func() {
+		remoteControlStatePath = previousPath
+		looksLikePriorHostInstall = previousHost
+	})
+
+	// Run #1: fresh host install without explicit flags defaults to false and persists state.
+	cfg1 := &pkg_flags.Config{}
+	cmd1 := remoteControlTestCommand(cfg1)
+	if err := cmd1.ParseFlags(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadEffectiveConfig(cmd1, cfg1); err != nil {
+		t.Fatal(err)
+	}
+	if cfg1.RemoteControlEnabled {
+		t.Fatal("Run #1 fresh host install must default remote control off")
+	}
+	enabled, ok, err := remotecontrol.Read(statePath)
+	if err != nil || !ok || enabled {
+		t.Fatalf("Run #1 must persist remote-control.state enabled=false; got enabled=%t ok=%t err=%v", enabled, ok, err)
+	}
+
+	// Simulate month_rotate writing net_static.json alongside the executable.
+	if err := os.WriteFile(filepath.Join(execDir, "net_static.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !dirLooksLikePriorHostInstall(execDir) {
+		t.Fatal("expected net_static.json to trigger dirLooksLikePriorHostInstall heuristic")
+	}
+
+	// Run #2: restart without flags must read persisted false and MUST NOT flip remote control ON.
+	cfg2 := &pkg_flags.Config{}
+	cmd2 := remoteControlTestCommand(cfg2)
+	if err := cmd2.ParseFlags(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadEffectiveConfig(cmd2, cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if cfg2.RemoteControlEnabled {
+		t.Fatal("Run #2 must remain remote control off after net_static.json is created")
 	}
 }
 

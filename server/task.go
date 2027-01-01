@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,6 +36,9 @@ var (
 	finishRetryDelay   func(attempt int) time.Duration
 	recoveryMu         sync.Mutex
 	recoveryStarted    bool
+	recoveryCancel     context.CancelFunc
+	recoveryDone       chan struct{}
+	recoveryTokenFn    = func() string { return flags.Token }
 	recoverMinSleep    = time.Second
 )
 
@@ -50,14 +52,32 @@ func StartTaskRecovery(ctx context.Context) {
 	if recoveryStarted || execLog == nil {
 		return
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	store := execLog
 	recoveryStarted = true
-	go recoverLoop(ctx, execLog)
+	recoveryCancel = cancel
+	recoveryDone = done
+	go func() {
+		defer close(done)
+		recoverLoop(runCtx, store)
+	}()
 }
 
 func resetTaskRecoveryForTest() {
 	recoveryMu.Lock()
+	cancel := recoveryCancel
+	done := recoveryDone
 	recoveryStarted = false
+	recoveryCancel = nil
+	recoveryDone = nil
 	recoveryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func recoverLoop(ctx context.Context, store *tasklog.Log) {
@@ -69,7 +89,7 @@ func recoverLoop(ctx context.Context, store *tasklog.Log) {
 		if ctx.Err() != nil {
 			return
 		}
-		if strings.TrimSpace(flags.Token) == "" {
+		if strings.TrimSpace(recoveryTokenFn()) == "" {
 			if !sleepCtx(ctx, backoff) {
 				return
 			}
@@ -77,6 +97,9 @@ func recoverLoop(ctx context.Context, store *tasklog.Log) {
 			continue
 		}
 		recoverPendingReportsWith(ctx, store, uploadTaskResult)
+		if ctx.Err() != nil {
+			return
+		}
 		if len(store.PendingReports()) == 0 {
 			backoff = recoverBackoff(0)
 		} else {
@@ -125,10 +148,6 @@ func sleepCtx(ctx context.Context, delay time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
-}
-
-func recoverInterruptedTasksWith(store *tasklog.Log, upload taskResultUploader) {
-	recoverPendingReportsWith(context.Background(), store, upload)
 }
 
 func recoverPendingReportsWith(ctx context.Context, store *tasklog.Log, upload taskResultUploader) {
@@ -251,6 +270,13 @@ func NewTask(task_id, command string) {
 	executeAcceptedTask(task_id, command)
 }
 
+const (
+	maxConcurrentTasks = 8
+	defaultTaskTimeout = 30 * time.Minute
+)
+
+var taskExecSem = make(chan struct{}, maxConcurrentTasks)
+
 func executeAcceptedTask(task_id, command string) {
 	if strings.TrimSpace(command) == "" {
 		finishTask(task_id, "No command provided", 0)
@@ -262,6 +288,13 @@ func executeAcceptedTask(task_id, command string) {
 	}
 	if len(command) > 64<<10 {
 		finishTask(task_id, "Command is too long", -1)
+		return
+	}
+	select {
+	case taskExecSem <- struct{}{}:
+		defer func() { <-taskExecSem }()
+	default:
+		finishTask(task_id, "Too many concurrent tasks running on this agent", -1)
 		return
 	}
 	log.Printf("Executing task %s", task_id)
@@ -324,42 +357,10 @@ func finishRetrySleep(attempt int) time.Duration {
 }
 
 func runTaskCommand(command string) (string, int) {
-	cmd, cleanup, err := buildTaskCommand(command)
-	if err != nil {
-		return err.Error(), -1
-	}
-	defer cleanup()
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err = cmd.Run()
-
-	result := decodeCommandOutput(stdout.Bytes())
-	if stderr.Len() > 0 {
-		result = appendErrorResult(result, decodeCommandOutput(stderr.Bytes()))
-	}
-	result = strings.ReplaceAll(result, "\r\n", "\n")
 	const maxResultBytes = 1 << 20
-	if len(result) > maxResultBytes {
-		result = result[:maxResultBytes]
-		for len(result) > 0 && result[len(result)-1]&0xc0 == 0x80 {
-			result = result[:len(result)-1]
-		}
-		result += "\n[truncated]"
-	}
-	exitCode := 0
-	if err != nil {
-		if exitError, ok := err.(*exec.ExitError); ok {
-			exitCode = exitError.ExitCode()
-		} else {
-			result = appendErrorResult(result, err.Error())
-			exitCode = -1
-		}
-	}
-
-	return result, exitCode
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTaskTimeout)
+	defer cancel()
+	return runManagedCommand(ctx, command, "", maxResultBytes, "task timed out")
 }
 
 func buildTaskCommand(command string) (*exec.Cmd, func(), error) {
@@ -392,7 +393,7 @@ func buildTaskCommand(command string) (*exec.Cmd, func(), error) {
 			cleanup()
 			return nil, func() {}, err
 		}
-		cmd = exec.Command("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptFile.Name())
+		cmd = exec.Command(windowsPowerShellPath(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", scriptFile.Name())
 		return cmd, cleanup, nil
 	} else {
 		cmd = exec.Command("sh", "-s")
@@ -476,6 +477,10 @@ func icmpPing(target string, timeout time.Duration) (float64, error) {
 	pinger.Count = 1
 	pinger.Timeout = timeout
 	pinger.SetPrivileged(true)
+	if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
+		// Use CS0 (TrafficClass=0) on IPv6 ICMP probes to avoid drops on strict paths.
+		pinger.SetTrafficClass(0)
+	}
 	err = pinger.Run()
 	if err != nil {
 		return -1, err

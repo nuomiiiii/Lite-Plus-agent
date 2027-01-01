@@ -68,9 +68,7 @@ service_name="lite-agent"
 target_dir="/opt/lite-agent"
 github_proxy=""
 install_version="" # New parameter for specifying version
-legacy_service_name="komari-agent"
 github_repo="nuomiiiii/Lite-agent"
-custom_layout=false
 
  
 
@@ -90,7 +88,8 @@ case $os_type in
         os_name="linux"
         ;;
     FreeBSD)
-        os_name="freebsd"
+        log_error "FreeBSD is not supported by install.sh (rc.d service management is not implemented). Please download Lite-agent-freebsd-<arch> manually from GitHub Releases."
+        exit 1
         ;;
     MINGW*|MSYS*|CYGWIN*)
         os_name="windows"
@@ -107,20 +106,22 @@ agent_args=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --install-dir)
+            [ $# -ge 2 ] || { log_error "Missing value for $1"; exit 1; }
             target_dir="$2"
-            custom_layout=true
             shift 2
             ;;
         --install-service-name)
+            [ $# -ge 2 ] || { log_error "Missing value for $1"; exit 1; }
             service_name="$2"
-            custom_layout=true
             shift 2
             ;;
         --install-ghproxy)
+            [ $# -ge 2 ] || { log_error "Missing value for $1"; exit 1; }
             github_proxy="$2"
             shift 2
             ;;
         --install-version)
+            [ $# -ge 2 ] || { log_error "Missing value for $1"; exit 1; }
             install_version="$2"
             shift 2
             ;;
@@ -138,6 +139,24 @@ done
 
 # Remove leading space from agent_args if present
 agent_args="${agent_args# }"
+
+# Validate install parameters before touching any paths, URLs, or service units
+if [[ -z "$target_dir" ]] || [[ ! "$target_dir" =~ ^/[A-Za-z0-9._/@:+-]+$ ]] || [[ "${target_dir}/" == *"/../"* ]]; then
+    log_error "Invalid install directory: $target_dir (must be an absolute path without '..' segments or special characters)"
+    exit 1
+fi
+if [[ -z "$service_name" ]] || [[ ! "$service_name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$service_name" == *..* ]] || [[ "$service_name" == .* ]] || [[ "$service_name" == -* ]]; then
+    log_error "Invalid service name: $service_name (allowed: letters, digits, ., _, -)"
+    exit 1
+fi
+if [[ -n "$install_version" ]] && { [[ ! "$install_version" =~ ^v?[A-Za-z0-9._-]+$ ]] || [[ "$install_version" == *..* ]] || [[ "$install_version" == .* ]] || [[ "$install_version" == -* ]]; }; then
+    log_error "Invalid install version: $install_version (allowed: letters, digits, ., _, -)"
+    exit 1
+fi
+if [[ -n "$github_proxy" ]] && [[ ! "$github_proxy" =~ ^https://[^[:space:][:cntrl:]/]+(/[^[:space:][:cntrl:]]*)?$ ]]; then
+    log_error "GitHub proxy must be a valid https:// URL: $github_proxy"
+    exit 1
+fi
 
 args_have_flag() {
     local args="$1"
@@ -203,15 +222,14 @@ managed_service_unit_exists() {
     [ -f "/etc/init/${name}.conf" ] && return 0
     if [ "$os_name" = "darwin" ]; then
         [ -f "/Library/LaunchDaemons/com.lite.${name}.plist" ] && return 0
-        [ -f "/Library/LaunchDaemons/com.komari.${name}.plist" ] && return 0
         [ -f "$HOME/Library/LaunchAgents/com.lite.${name}.plist" ] && return 0
-        [ -f "$HOME/Library/LaunchAgents/com.komari.${name}.plist" ] && return 0
     fi
     return 1
 }
 
 extract_args_after_binary() {
     local line="$1"
+    line="${line#"${line%%[![:space:]]*}"}"
     line="${line#ExecStart=}"
     line="${line#exec }"
     line="${line#\"}"
@@ -222,9 +240,80 @@ extract_args_after_binary() {
     printf '%s' "$*"
 }
 
+read_launchd_plist_args() {
+    local plist="$1"
+    local args=""
+    if [ -x /usr/libexec/PlistBuddy ]; then
+        local idx=1
+        local val=""
+        if ! /usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" "$plist" >/dev/null 2>&1; then
+            return 1
+        fi
+        while val=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:${idx}" "$plist" 2>/dev/null); do
+            args="${args} ${val}"
+            idx=$((idx + 1))
+        done
+        printf '%s' "${args# }"
+        return 0
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        local parsed=""
+        if parsed=$(python3 - "$plist" <<'PY' 2>/dev/null
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    data = plistlib.load(f)
+pa = data.get("ProgramArguments")
+if not isinstance(pa, list) or len(pa) == 0:
+    sys.exit(1)
+sys.stdout.write(" ".join(str(x) for x in pa[1:]))
+PY
+        ); then
+            printf '%s' "$parsed"
+            return 0
+        fi
+    fi
+    if command -v plutil >/dev/null 2>&1; then
+        local xml=""
+        xml=$(plutil -convert xml1 -o - "$plist" 2>/dev/null) || return 1
+        local parsed=""
+        parsed=$(printf '%s\n' "$xml" | awk '
+            BEGIN { apos = sprintf("%c", 39) }
+            /<key>ProgramArguments<\/key>/ { in_key=1; next }
+            in_key {
+                if (/^[[:space:]]*$/) next
+                if (/<array>/) { in_arr=1; in_key=0; next }
+                in_key=0
+                next
+            }
+            in_arr && /<\/array>/ { in_arr=0; next }
+            in_arr && /<string>.*<\/string>/ {
+                sub(/^.*<string>/, "")
+                sub(/<\/string>.*$/, "")
+                gsub(/&lt;/, "<")
+                gsub(/&gt;/, ">")
+                gsub(/&quot;/, "\"")
+                gsub(/&apos;/, apos)
+                gsub(/&amp;/, "\\&")
+                count++
+                if (count > 1) {
+                    if (out != "") out = out " "
+                    out = out $0
+                }
+            }
+            END {
+                if (count == 0) exit 1
+                printf "%s", out
+            }
+        ') || return 1
+        printf '%s' "$parsed"
+        return 0
+    fi
+    return 1
+}
+
 read_service_args_from_unit() {
     local name="$1"
-    local unit line
+    local line plist=""
     if [ -f "/etc/systemd/system/${name}.service" ]; then
         line=$(grep -E '^ExecStart=' "/etc/systemd/system/${name}.service" | head -n1)
         if [ -n "$line" ]; then
@@ -244,10 +333,29 @@ read_service_args_from_unit() {
         fi
     fi
     if [ -f "/etc/init/${name}.conf" ]; then
-        line=$(grep -E '^exec ' "/etc/init/${name}.conf" | head -n1)
+        line=$(grep -E '^[[:space:]]*exec ' "/etc/init/${name}.conf" | head -n1)
         if [ -n "$line" ]; then
             extract_args_after_binary "$line"
             return 0
+        fi
+    fi
+    if [ "$os_name" = "darwin" ]; then
+        if [[ "$target_dir" =~ ^/Users/.* ]] || [ "$EUID" -ne 0 ]; then
+            if [ -f "$HOME/Library/LaunchAgents/com.lite.${name}.plist" ]; then
+                plist="$HOME/Library/LaunchAgents/com.lite.${name}.plist"
+            elif [ -f "/Library/LaunchDaemons/com.lite.${name}.plist" ]; then
+                plist="/Library/LaunchDaemons/com.lite.${name}.plist"
+            fi
+        else
+            if [ -f "/Library/LaunchDaemons/com.lite.${name}.plist" ]; then
+                plist="/Library/LaunchDaemons/com.lite.${name}.plist"
+            elif [ -f "$HOME/Library/LaunchAgents/com.lite.${name}.plist" ]; then
+                plist="$HOME/Library/LaunchAgents/com.lite.${name}.plist"
+            fi
+        fi
+        if [ -n "$plist" ]; then
+            read_launchd_plist_args "$plist"
+            return $?
         fi
     fi
     return 1
@@ -299,12 +407,8 @@ preserve_existing_config_arg() {
 
 read_existing_managed_service_args() {
     if managed_service_unit_exists "$service_name"; then
-        read_service_args_from_unit "$service_name" || true
-        return 0
-    fi
-    if [ "$custom_layout" != true ] && managed_service_unit_exists "$legacy_service_name"; then
-        read_service_args_from_unit "$legacy_service_name" || true
-        return 0
+        read_service_args_from_unit "$service_name"
+        return $?
     fi
     return 1
 }
@@ -324,8 +428,15 @@ apply_remote_control_install_args() {
         agent_args="${agent_args# }"
         return
     fi
-    if existing=$(read_existing_managed_service_args); then
-        managed=true
+    if managed_service_unit_exists "$service_name"; then
+        if existing=$(read_service_args_from_unit "$service_name"); then
+            managed=true
+        else
+            log_warning "Existing service unit for ${service_name} could not be parsed; defaulting remote control to disabled"
+            agent_args="${agent_args} --enable-remote-control=false"
+            agent_args="${agent_args# }"
+            return
+        fi
     fi
     if [ "$managed" != true ]; then
         agent_args="${agent_args} --enable-remote-control=false"
@@ -387,93 +498,6 @@ else
 fi
 echo ""
 
-# Function to uninstall the previous installation
-uninstall_named_service() {
-    local name="$1"
-    local unit_file="/etc/systemd/system/${name}.service"
-    local drop_in="/etc/systemd/system/${name}.service.d"
-    local wants_link="/etc/systemd/system/multi-user.target.wants/${name}.service"
-    local has_unit=false
-    local cleaned=false
-    if command -v systemctl >/dev/null 2>&1; then
-        if [ -f "$unit_file" ] || [ -L "$unit_file" ]; then
-            has_unit=true
-        fi
-        if systemctl is-active --quiet "${name}.service" 2>/dev/null; then
-            systemctl stop "${name}.service" >/dev/null 2>&1 || true
-        fi
-        if [ "$has_unit" = true ]; then
-            log_info "Stopping and disabling existing systemd service ${name}..."
-            systemctl stop "${name}.service" >/dev/null 2>&1 || true
-            systemctl disable "${name}.service" >/dev/null 2>&1 || true
-        fi
-        if [ "$has_unit" = true ] || [ -e "$wants_link" ] || [ -d "$drop_in" ]; then
-            rm -f "$wants_link"
-            rm -f "$unit_file"
-            rm -rf "$drop_in"
-            systemctl daemon-reload >/dev/null 2>&1 || true
-            cleaned=true
-        fi
-    fi
-    if [ "$has_unit" = true ] || [ "$cleaned" = true ]; then
-        return
-    fi
-    if command -v rc-service >/dev/null 2>&1 && [ -f "/etc/init.d/${name}" ]; then
-        log_info "Stopping and disabling existing OpenRC service ${name}..."
-        rc-service ${name} stop
-        rc-update del ${name} default
-        rm -f "/etc/init.d/${name}"
-    elif command -v uci >/dev/null 2>&1 && [ -f "/etc/init.d/${name}" ]; then
-        log_info "Stopping and disabling existing procd service ${name}..."
-        /etc/init.d/${name} stop
-        /etc/init.d/${name} disable
-        rm -f "/etc/init.d/${name}"
-    elif command -v initctl >/dev/null 2>&1 && [ -f "/etc/init/${name}.conf" ]; then
-        log_info "Stopping and removing existing upstart service ${name}..."
-        initctl stop ${name}
-        rm -f "/etc/init/${name}.conf"
-    elif [ "$os_name" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
-        for prefix in com.lite com.komari; do
-            system_plist="/Library/LaunchDaemons/${prefix}.${name}.plist"
-            user_plist="$HOME/Library/LaunchAgents/${prefix}.${name}.plist"
-            if [ -f "$system_plist" ]; then
-                log_info "Stopping and removing existing system launchd service ${prefix}.${name}..."
-                launchctl bootout system "$system_plist" 2>/dev/null || true
-                rm -f "$system_plist"
-            fi
-            if [ -f "$user_plist" ]; then
-                log_info "Stopping and removing existing user launchd service ${prefix}.${name}..."
-                launchctl bootout gui/$(id -u) "$user_plist" 2>/dev/null || true
-                rm -f "$user_plist"
-            fi
-        done
-    fi
-}
-
-copy_sidecars_from() {
-    local src="$1"
-    if [ ! -d "$src" ] || [ "$src" = "$target_dir" ]; then
-        return
-    fi
-    mkdir -p "$target_dir"
-    local name
-    for name in auto-discovery.json net_static.json net_static.json.bak node.json remote-control.state config.json; do
-        if [ -f "$src/$name" ] && [ ! -f "$target_dir/$name" ]; then
-            log_info "Copying $name from $src to $target_dir"
-            cp -a "$src/$name" "$target_dir/$name"
-        fi
-    done
-}
-
-prevent_service_restart() {
-    local name="$1"
-    if command -v systemctl >/dev/null 2>&1 && [ -f "/etc/systemd/system/${name}.service" ]; then
-        mkdir -p "/etc/systemd/system/${name}.service.d"
-        printf '[Service]\nRestart=no\n' > "/etc/systemd/system/${name}.service.d/restart.conf"
-        systemctl daemon-reload
-    fi
-}
-
 new_service_running() {
     if command -v systemctl >/dev/null 2>&1; then
         systemctl is-active --quiet "${service_name}.service"
@@ -510,48 +534,6 @@ wait_new_service() {
     return 1
 }
 
-legacy_install_detected() {
-    if managed_service_unit_exists "$legacy_service_name"; then
-        return 0
-    fi
-    local src
-    for src in "/opt/komari" "/usr/local/komari" "$HOME/.komari" "/c/komari"; do
-        if [ -d "$src" ] && [ "$src" != "$target_dir" ]; then
-            return 0
-        fi
-    done
-    return 1
-}
-
-retire_legacy_service() {
-    if [ "$custom_layout" = true ]; then
-        return
-    fi
-    if [ "$service_name" = "$legacy_service_name" ]; then
-        return
-    fi
-    if ! managed_service_unit_exists "$legacy_service_name"; then
-        return
-    fi
-    log_step "Retiring legacy service ${legacy_service_name} after Lite-agent is running..."
-    prevent_service_restart "$legacy_service_name"
-    uninstall_named_service "$legacy_service_name"
-}
-
-# Keep an existing komari-agent process running until Lite-agent is up.
-# Nothing is printed when no komari-agent service or directory is present.
-# Custom --install-dir / --install-service-name installs do not migrate default paths.
-if [ "$custom_layout" != true ]; then
-    copy_sidecars_from "/opt/komari"
-    copy_sidecars_from "/usr/local/komari"
-    copy_sidecars_from "$HOME/.komari"
-    copy_sidecars_from "/c/komari"
-else
-    if legacy_install_detected; then
-        log_step "Custom install layout; leaving komari-agent in place."
-    fi
-    uninstall_named_service "$service_name"
-fi
 preserve_existing_config_arg
 
 install_dependencies() {
@@ -619,7 +601,7 @@ case $arch in
     i386|i686)
         # x86 (32-bit) support
         case $os_name in
-            freebsd|linux|windows)
+            linux|windows)
                 arch="386"
                 ;;
             *)
@@ -631,7 +613,7 @@ case $arch in
     armv7*|armv6*)
         # ARM 32-bit support
         case $os_name in
-            freebsd|linux)
+            linux)
                 arch="arm"
                 ;;
             *)
@@ -673,39 +655,297 @@ build_download_url() {
     fi
 }
 
+build_release_api_url() {
+    local repo="$1"
+    if [ "$version_to_install" = "latest" ]; then
+        echo "https://api.github.com/repos/${repo}/releases/latest"
+    else
+        echo "https://api.github.com/repos/${repo}/releases/tags/${version_to_install}"
+    fi
+}
+
+compute_sha256() {
+    local target="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$target" | awk '{print tolower($1)}'
+        return 0
+    fi
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -- "$target" | awk '{print tolower($1)}'
+        return 0
+    fi
+    if command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$target" | awk '{print tolower($NF)}'
+        return 0
+    fi
+    return 1
+}
+
+lookup_sha256_in_sums() {
+    local sums_file="$1"
+    local target_name="$2"
+    awk -v target="$target_name" '
+        {
+            sub(/\r$/, "")
+            if (NF == 2) {
+                digest = tolower($1)
+                name = $2
+                sub(/^\*/, "", name)
+                sub(/^\.\//, "", name)
+                if (name == target && length(digest) == 64 && digest ~ /^[0-9a-f]+$/) {
+                    print digest
+                    found = 1
+                    exit 0
+                }
+            }
+        }
+        END {
+            if (!found) exit 1
+        }
+    ' "$sums_file"
+}
+
+lookup_sha256_in_release_json_awk() {
+    local json_file="$1"
+    local target_name="$2"
+    awk -v target="$target_name" '
+        BEGIN {
+            depth = 0
+            in_str = 0
+            esc = 0
+            capture = 0
+            str = ""
+            assets_arr_depth = 0
+            in_asset = 0
+            asset_name = ""
+            asset_digest = ""
+            found = 0
+        }
+        {
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                ch = substr($0, i, 1)
+                if (in_str) {
+                    if (esc) {
+                        if (capture) str = str "\\" ch
+                        esc = 0
+                    } else if (ch == "\\") {
+                        esc = 1
+                    } else if (ch == "\"") {
+                        in_str = 0
+                        if (kind[depth] == "{") {
+                            if (!after_colon[depth]) {
+                                cur_key[depth] = str
+                            } else {
+                                if (in_asset && depth == assets_arr_depth + 1) {
+                                    if (cur_key[depth] == "name") {
+                                        asset_name = str
+                                    } else if (cur_key[depth] == "digest") {
+                                        asset_digest = str
+                                    }
+                                }
+                                cur_key[depth] = ""
+                                after_colon[depth] = 0
+                            }
+                        }
+                        str = ""
+                        capture = 0
+                    } else {
+                        if (capture) str = str ch
+                    }
+                    continue
+                }
+                if (ch == "\"") {
+                    in_str = 1
+                    esc = 0
+                    str = ""
+                    capture = 0
+                    if (kind[depth] == "{") {
+                        if (!after_colon[depth] && (depth == 1 || (in_asset && depth == assets_arr_depth + 1))) {
+                            capture = 1
+                        } else if (after_colon[depth] && in_asset && depth == assets_arr_depth + 1 && (cur_key[depth] == "name" || cur_key[depth] == "digest")) {
+                            capture = 1
+                        }
+                    }
+                } else if (ch == "{") {
+                    if (assets_arr_depth > 0 && depth == assets_arr_depth) {
+                        in_asset = 1
+                        asset_name = ""
+                        asset_digest = ""
+                    }
+                    depth++
+                    kind[depth] = "{"
+                    cur_key[depth] = ""
+                    after_colon[depth] = 0
+                } else if (ch == "}") {
+                    if (in_asset && depth == assets_arr_depth + 1) {
+                        if (asset_name == target && substr(asset_digest, 1, 7) == "sha256:") {
+                            hex = tolower(substr(asset_digest, 8))
+                            if (length(hex) == 64 && hex ~ /^[0-9a-f]+$/) {
+                                print hex
+                                found = 1
+                                exit 0
+                            }
+                        }
+                        in_asset = 0
+                        asset_name = ""
+                        asset_digest = ""
+                    }
+                    if (depth > 0) {
+                        delete kind[depth]
+                        delete cur_key[depth]
+                        delete after_colon[depth]
+                        depth--
+                    }
+                    if (depth > 0 && kind[depth] == "{") {
+                        cur_key[depth] = ""
+                        after_colon[depth] = 0
+                    }
+                } else if (ch == "[") {
+                    is_assets = (depth == 1 && kind[1] == "{" && cur_key[1] == "assets" && after_colon[1])
+                    depth++
+                    kind[depth] = "["
+                    cur_key[depth] = ""
+                    after_colon[depth] = 0
+                    if (is_assets) {
+                        assets_arr_depth = depth
+                    }
+                } else if (ch == "]") {
+                    if (assets_arr_depth > 0 && depth == assets_arr_depth) {
+                        assets_arr_depth = 0
+                    }
+                    if (depth > 0) {
+                        delete kind[depth]
+                        delete cur_key[depth]
+                        delete after_colon[depth]
+                        depth--
+                    }
+                    if (depth > 0 && kind[depth] == "{") {
+                        cur_key[depth] = ""
+                        after_colon[depth] = 0
+                    }
+                } else if (ch == ":") {
+                    if (depth > 0 && kind[depth] == "{") {
+                        after_colon[depth] = 1
+                    }
+                } else if (ch == ",") {
+                    if (depth > 0 && kind[depth] == "{") {
+                        cur_key[depth] = ""
+                        after_colon[depth] = 0
+                    }
+                }
+            }
+        }
+        END {
+            if (!found) exit 1
+        }
+    ' "$json_file"
+}
+
+lookup_sha256_in_release_json() {
+    local json_file="$1"
+    local target_name="$2"
+    local digest="" hex=""
+    if command -v jq >/dev/null 2>&1; then
+        digest=$(jq -r --arg name "$target_name" '
+            [(.assets // [])[] | select(.name == $name) | .digest | select(type == "string")] | .[0] // empty
+        ' "$json_file" 2>/dev/null) || digest=""
+        if [[ "$digest" == sha256:* ]]; then
+            hex="$(printf '%s' "${digest#sha256:}" | tr '[:upper:]' '[:lower:]')"
+            if [ "${#hex}" -eq 64 ] && [[ "$hex" =~ ^[0-9a-f]+$ ]]; then
+                printf '%s\n' "$hex"
+                return 0
+            fi
+        fi
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        hex=$(python3 - "$json_file" "$target_name" <<'PY' 2>/dev/null
+import json, re, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+target = sys.argv[2]
+for asset in data.get("assets") or []:
+    if isinstance(asset, dict) and asset.get("name") == target:
+        digest = asset.get("digest")
+        if isinstance(digest, str):
+            m = re.fullmatch(r"sha256:([0-9a-fA-F]{64})", digest)
+            if m:
+                sys.stdout.write(m.group(1).lower() + "\n")
+                sys.exit(0)
+sys.exit(1)
+PY
+        ) || hex=""
+        if [ "${#hex}" -eq 64 ] && [[ "$hex" =~ ^[0-9a-f]+$ ]]; then
+            printf '%s\n' "$hex"
+            return 0
+        fi
+    fi
+    lookup_sha256_in_release_json_awk "$json_file" "$target_name"
+}
+
 log_step "Creating installation directory: ${GREEN}$target_dir${NC}"
 mkdir -p "$target_dir"
 
 # curl -o cannot overwrite a running executable (ETXTBSY / "Text file busy").
-# Write a new inode, then replace the name so a live Lite-agent can keep running
-# until the service is restarted.
-download_path_tmp="${agent_path}.new"
-rm -f "$download_path_tmp"
+# Write a new inode and verify SHA-256 against SHA256SUMS (or GitHub Release
+# API assets[].digest fallback) before replacing $agent_path so a live
+# Lite-agent keeps running until the service restarts.
+download_path_tmp="${agent_path}.new.$$"
+sums_path_tmp="${agent_path}.SHA256SUMS.$$"
+release_json_tmp="${agent_path}.release.json.$$"
+rm -f "$download_path_tmp" "$sums_path_tmp" "$release_json_tmp"
 
-download_ok=false
-for candidate in \
-    "${github_repo}|${file_name}"; do
-    repo="${candidate%%|*}"
-    name="${candidate##*|}"
-    download_url="$(build_download_url "$repo" "$name")"
-    if [ -n "$github_proxy" ]; then
-        log_step "Downloading $name via proxy..."
-    else
-        log_step "Downloading $name directly..."
-    fi
-    log_info "URL: ${CYAN}$download_url${NC}"
-    if curl --fail --show-error -L -A "Lite-agent-install (+https://github.com/nuomiiiii/Lite-agent)" -o "$download_path_tmp" "$download_url"; then
-        download_ok=true
-        break
-    fi
-    rm -f "$download_path_tmp"
-    log_warning "Download from $repo/$name failed, trying next source..."
-done
-
-if [ "$download_ok" != true ]; then
+download_url="$(build_download_url "$github_repo" "$file_name")"
+sums_url="$(build_download_url "$github_repo" "SHA256SUMS")"
+if [ -n "$github_proxy" ]; then
+    log_step "Downloading $file_name via proxy..."
+else
+    log_step "Downloading $file_name directly..."
+fi
+log_info "URL: ${CYAN}$download_url${NC}"
+if ! curl --fail --show-error -L -A "Lite-agent-install (+https://github.com/nuomiiiii/Lite-agent)" -o "$download_path_tmp" "$download_url"; then
+    rm -f "$download_path_tmp" "$sums_path_tmp" "$release_json_tmp"
     log_error "Download failed"
     exit 1
 fi
+
+expected_sha256=""
+log_step "Downloading SHA256SUMS..."
+log_info "URL: ${CYAN}$sums_url${NC}"
+if curl --fail --show-error -L -A "Lite-agent-install (+https://github.com/nuomiiiii/Lite-agent)" -o "$sums_path_tmp" "$sums_url"; then
+    expected_sha256="$(lookup_sha256_in_sums "$sums_path_tmp" "$file_name")" || expected_sha256=""
+fi
+rm -f "$sums_path_tmp"
+
+if [ "${#expected_sha256}" -ne 64 ] || [[ ! "$expected_sha256" =~ ^[0-9a-f]+$ ]]; then
+    release_api_url="$(build_release_api_url "$github_repo")"
+    log_warning "SHA256SUMS unavailable or missing entry for ${file_name}; falling back to GitHub Release API digest..."
+    log_info "URL: ${CYAN}$release_api_url${NC}"
+    if curl --fail --silent --show-error -L -H "Accept: application/vnd.github+json" -A "Lite-agent-install (+https://github.com/nuomiiiii/Lite-agent)" -o "$release_json_tmp" "$release_api_url"; then
+        expected_sha256="$(lookup_sha256_in_release_json "$release_json_tmp" "$file_name")" || expected_sha256=""
+    fi
+    rm -f "$release_json_tmp"
+fi
+
+if [ "${#expected_sha256}" -ne 64 ] || [[ ! "$expected_sha256" =~ ^[0-9a-f]+$ ]]; then
+    rm -f "$download_path_tmp"
+    log_error "Failed to obtain a valid SHA-256 checksum for ${file_name} from SHA256SUMS or GitHub Release API; refusing to install unverified binary"
+    exit 1
+fi
+
+actual_sha256="$(compute_sha256 "$download_path_tmp")" || true
+if [ "${#actual_sha256}" -ne 64 ] || [[ ! "$actual_sha256" =~ ^[0-9a-f]+$ ]]; then
+    rm -f "$download_path_tmp"
+    log_error "Unable to compute SHA-256 checksum (install sha256sum, shasum, or openssl); aborting"
+    exit 1
+fi
+
+if [ "$actual_sha256" != "$expected_sha256" ]; then
+    rm -f "$download_path_tmp"
+    log_error "SHA-256 verification failed for ${file_name} (expected ${expected_sha256}, got ${actual_sha256}); aborting"
+    exit 1
+fi
+log_success "Verified ${file_name} SHA-256 checksum."
 
 chmod +x "$download_path_tmp"
 if ! mv -f "$download_path_tmp" "$agent_path"; then
@@ -1038,14 +1278,9 @@ fi
 
 if [ "$init_system" != "nixos" ]; then
     if ! wait_new_service; then
-        if managed_service_unit_exists "$legacy_service_name"; then
-            log_error "Lite-agent service ${service_name} did not become running; leaving komari-agent in place"
-        else
-            log_error "Lite-agent service ${service_name} did not become running"
-        fi
+        log_error "Lite-agent service ${service_name} did not become running"
         exit 1
     fi
-    retire_legacy_service
 fi
 
 echo ""

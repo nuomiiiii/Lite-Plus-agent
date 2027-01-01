@@ -2,7 +2,7 @@
 
 Lite 的跨平台节点监控 Agent。本仓库版本在基础监控之外，支持安全远程终端、文件管理、远程命令、Cloudflare Access、在线配置下发与配置结果回执。
 
-当前稳定版本：`2.4.0.0`
+当前稳定版本：`2.4.1.0`
 
 使用 MCP 代理功能，Lite需升级至 2.3.3 或更高版本。
 
@@ -21,34 +21,7 @@ bash <(curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-agent/main/inst
   --enable-remote-control=false
 ```
 
-安装脚本支持 Linux、macOS 和 FreeBSD，并可通过 `--install-dir`、`--install-service-name`、`--install-ghproxy`、`--install-version` 调整安装过程。需要开启远程控制时，把 `--enable-remote-control=false` 换成 `--enable-remote-control`。
-
-### 从 komari-agent 迁移
-
-机器上如果已经在跑上游 `komari-agent`，不要用 Lite 后台新节点的部署命令（那会换新 Token）。在原机器上执行迁移脚本：它会自行完成夺舍，装成 Lite-agent，确认新服务起来后再卸掉 `komari-agent`。
-
-主控地址没变：
-
-```bash
-curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-agent/main/migrate.sh | sudo bash
-```
-
-主控换了新地址：
-
-```bash
-curl -sL https://raw.githubusercontent.com/nuomiiiii/Lite-agent/main/migrate.sh | sudo bash -s -- \
-  --endpoint "https://lite.example.com"
-```
-
-Windows：
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "iwr https://raw.githubusercontent.com/nuomiiiii/Lite-agent/main/migrate.ps1 -UseBasicParsing -OutFile 'migrate.ps1'; & .\migrate.ps1"
-```
-
-新地址同样追加 `--endpoint "https://lite.example.com"`。GitHub 访问困难时可加 `--install-ghproxy`。不要给迁移脚本传 `--token`，也不要改安装目录或服务名，否则不会按原节点接手，也不会卸掉上游 Agent。
-
-Docker 请用原来的 `-e` `-t` 重建 Lite-agent 容器，不要在容器里跑迁移脚本。
+安装脚本支持 Linux 和 macOS，并可通过 `--install-dir`、`--install-service-name`、`--install-ghproxy`、`--install-version` 调整安装过程。需要开启远程控制时，把 `--enable-remote-control=false` 换成 `--enable-remote-control`。
 
 ### Docker
 
@@ -59,7 +32,7 @@ docker pull ghcr.io/nuomiiiii/lite-agent:latest
 也可以拉取固定版本：
 
 ```bash
-docker pull ghcr.io/nuomiiiii/lite-agent:2.4.0.0
+docker pull ghcr.io/nuomiiiii/lite-agent:2.4.1.0
 ```
 
 容器的启动参数、宿主机目录挂载和节点 Token 请以 Lite 后台生成的部署命令为准。Docker 部署不会在容器内替换 Agent 二进制；升级时需拉取新镜像并重建容器。
@@ -76,7 +49,7 @@ chmod +x ./Lite-agent-linux-amd64
   --enable-remote-control=false
 ```
 
-未禁用自动更新的二进制安装会自动检查稳定版本，也可以通过 Lite 面板发起 Agent 更新。自动更新只替换程序文件，不会修改服务启动参数、容器参数或节点 Token。
+未禁用自动更新的二进制安装会自动检查并升级稳定版本。自动更新只替换程序文件，不会修改服务启动参数、容器参数或节点 Token。
 
 ## 主要能力
 
@@ -197,7 +170,7 @@ Agent 会向 Lite 回报当前实际生效的配置。保存配置后，状态�
 
 ## 自动更新
 
-本仓库构建的 Agent 默认从 `nuomiiiii/Lite-agent` 的 GitHub Releases 检查稳定版本，并只下载与当前系统和架构匹配的 `Lite-agent-*` 文件。已安装的 Lite-agent 不会再去 komari-agent 仓查找更新。
+本仓库构建的 Agent 默认从 `nuomiiiii/Lite-agent` 的 GitHub Releases 检查稳定版本，并只下载与当前系统和架构匹配的 `Lite-agent-*` 文件。
 
 以下任一方式可禁用自动更新：
 
@@ -253,5 +226,6 @@ Client ID 与 Client Secret 必须成对配置，可以选择命令行参数、�
 | `2.3.10.0` | 修复 CVE-2026-111943。当前 Agent 不受该问题影响，此次一并跟进。 |
 | `2.3.10.1` | 修复远程终端执行输出很多、耗时较长的命令后，过几分钟无法输入的 bug。请配套 Lite 2.3.10 同版本第一次更新。 |
 | `2.4.0.0` | 修复大于 512MiB 的机器仍被加上过紧内存上限、空载被 GC 打高的 bug。ping / 路由探测在连接闪断后仍会把结果传回面板。纯 IPv4 机器不再反复探测 IPv6 公网地址。 |
+| `2.4.1.0` | 移除从 komari-agent 迁移相关脚本和自动迁移逻辑；新增 MCP 分片文件传输、Linux cgroup CPU/内存统计、ZFS 存储池与手动磁盘容量配置；优化双栈连接、Windows 显卡过滤与输出解码；发布产物新增 SHA256SUMS 校验并强化自更新与路径安全检查。 |
 
 完整发布记录和升级说明请查看 [GitHub Releases](https://github.com/nuomiiiii/Lite-agent/releases)。

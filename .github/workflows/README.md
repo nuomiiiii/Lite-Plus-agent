@@ -151,7 +151,7 @@ Container-based updates and binary self-updates are different mechanisms:
 - The agent's own self-update logic updates the binary inside the running
   container filesystem. That does not update the Docker image. If the container
   is recreated, the image contents win again.
-- The Dockerfile creates `/.lite-agent-container` and keeps `/.komari-agent-container` for agents upgraded from komari-agent. Snapshot-aware auto-update
+- The Dockerfile creates `/.lite-agent-container`. Snapshot-aware auto-update
   uses that marker to skip binary self-update in containers and leave updates to
   image refresh tooling.
 
@@ -234,9 +234,11 @@ do not trigger normal stable-release note generation.
 Stable auto-update behavior:
 
 - The agent calls `update.CheckAndUpdate()` when auto-update is enabled.
-- `CheckAndUpdate()` uses `github.com/rhysd/go-github-selfupdate/selfupdate`.
-- That library's normal latest-release detection skips GitHub prereleases.
-- Therefore stable agents with auto-update enabled should not update to
+- `CheckAndUpdate()` queries the GitHub Releases API directly and selects the
+  newest non-draft, non-prerelease version via `selectLatestStableRelease()`,
+  then verifies the platform asset's SHA-256 checksum before replacing the
+  binary.
+- Therefore stable agents with auto-update enabled do not update to
   `Snapshot-*` prereleases.
 
 Snapshot auto-update behavior:
@@ -248,7 +250,7 @@ Snapshot auto-update behavior:
   asset name.
 - Snapshot agents update only to another snapshot prerelease.
 - Snapshot agents running in Docker skip binary self-update when
-  `/.lite-agent-container` or `/.komari-agent-container` exists.
+  `/.lite-agent-container` exists.
 
 The Docker image tag is not used as the binary version source. The Docker tag is
 always `snapshot` by design. Snapshot binary update decisions use the embedded

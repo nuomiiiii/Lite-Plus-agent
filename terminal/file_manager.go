@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nuomiiiii/lite-agent/internal/winpath"
 )
 
 const (
@@ -110,9 +112,11 @@ type fileResponseWriter interface {
 }
 
 type downloadHandle struct {
-	file *os.File
-	path string
-	size int64
+	mu     sync.Mutex
+	file   *os.File
+	path   string
+	size   int64
+	closed bool
 }
 
 type fileManager struct {
@@ -128,19 +132,22 @@ type fileManager struct {
 	reservedUploadBytes int64
 	activeDownloads     int
 	beforeHandle        func()
-	opCtx               context.Context
 }
 
-func newFileManager(writer fileResponseWriter) *fileManager {
+func newSyncFileManager(writer fileResponseWriter) *fileManager {
 	ctx, cancel := context.WithCancel(context.Background())
-	manager := &fileManager{
+	return &fileManager{
 		writer:    writer,
 		ctx:       ctx,
 		cancel:    cancel,
 		uploads:   make(map[string]*uploadState),
 		downloads: make(map[string]*downloadHandle),
-		jobs:      make(chan fileTask, fileQueueSize),
 	}
+}
+
+func newFileManager(writer fileResponseWriter) *fileManager {
+	manager := newSyncFileManager(writer)
+	manager.jobs = make(chan fileTask, fileQueueSize)
 	for i := 0; i < fileWorkerCount; i++ {
 		go manager.worker()
 	}
@@ -162,12 +169,17 @@ func (manager *fileManager) close() {
 	for _, upload := range uploads {
 		upload.mu.Lock()
 		_ = upload.file.Close()
-		_ = os.Remove(upload.tempPath)
+		_ = removeFileAllowReadOnly(upload.tempPath)
 		upload.mu.Unlock()
 	}
 	for _, handle := range downloads {
-		if handle != nil && handle.file != nil {
-			_ = handle.file.Close()
+		if handle != nil {
+			handle.mu.Lock()
+			if !handle.closed && handle.file != nil {
+				handle.closed = true
+				_ = handle.file.Close()
+			}
+			handle.mu.Unlock()
 		}
 	}
 }
@@ -247,21 +259,10 @@ func (manager *fileManager) handle(payload []byte) {
 	manager.handleCtx(manager.ctx, payload)
 }
 
-func (manager *fileManager) operationContext() context.Context {
-	if manager.opCtx != nil {
-		return manager.opCtx
-	}
-	if manager.ctx != nil {
-		return manager.ctx
-	}
-	return context.Background()
-}
-
 func (manager *fileManager) handleCtx(ctx context.Context, payload []byte) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	manager.opCtx = ctx
 	if err := ctx.Err(); err != nil {
 		var probe fileRequest
 		_ = json.Unmarshal(payload, &probe)
@@ -283,7 +284,7 @@ func (manager *fileManager) handleCtx(ctx context.Context, payload []byte) {
 	case "file.read":
 		manager.read(request)
 	case "file.write":
-		manager.write(request)
+		manager.write(ctx, request)
 	case "file.mkdir":
 		manager.mkdir(request)
 	case "file.create":
@@ -291,9 +292,9 @@ func (manager *fileManager) handleCtx(ctx context.Context, payload []byte) {
 	case "file.rename":
 		manager.rename(request)
 	case "file.copy":
-		manager.copy(request)
+		manager.copy(ctx, request)
 	case "file.delete":
-		manager.remove(request)
+		manager.remove(ctx, request)
 	case "file.upload.start":
 		manager.startUpload(request)
 	case "file.upload.chunk":
@@ -356,10 +357,24 @@ func normalizeFilePath(value string) (string, error) {
 	if value == "" {
 		return filesystemRoots()[0], nil
 	}
+	if runtime.GOOS == "windows" {
+		if err := winpath.ValidatePath(value, false); err != nil {
+			return "", err
+		}
+	}
 	if !filepath.IsAbs(value) {
 		value = filepath.Join(filesystemRoots()[0], value)
 	}
-	return filepath.Clean(value), nil
+	cleaned := filepath.Clean(value)
+	if runtime.GOOS == "windows" {
+		if err := winpath.ValidatePath(cleaned, false); err != nil {
+			return "", err
+		}
+		if err := winpath.RejectReparsePoints(cleaned, false); err != nil {
+			return "", err
+		}
+	}
+	return cleaned, nil
 }
 
 func parentFilePath(path string) string {
@@ -389,6 +404,12 @@ func (manager *fileManager) list(request fileRequest) {
 	if err != nil {
 		manager.respond(request, nil, err)
 		return
+	}
+	if runtime.GOOS == "windows" {
+		if err := winpath.RejectReparsePoints(path, true); err != nil {
+			manager.respond(request, nil, err)
+			return
+		}
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -489,6 +510,9 @@ func fitFileListEntries(path, parent string, offset, total int, entries []fileEn
 
 func (manager *fileManager) mkdir(request fileRequest) {
 	path, err := normalizeFilePath(request.Path)
+	if err == nil && runtime.GOOS == "windows" {
+		err = winpath.RejectReparsePoints(path, true)
+	}
 	if err == nil {
 		if request.Recursive {
 			err = os.MkdirAll(path, 0o755)
@@ -530,27 +554,45 @@ func (manager *fileManager) stat(request fileRequest) {
 	}, nil)
 }
 
+func openVerifiedRegularFile(path string) (*os.File, os.FileInfo, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if linfo.IsDir() {
+		return nil, nil, errors.New("path is a directory")
+	}
+	if !linfo.Mode().IsRegular() || linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, errors.New("only regular files can be opened")
+	}
+	file, err := openRegularFileNoFollow(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	finfo, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
+		_ = file.Close()
+		return nil, nil, errors.New("only regular files can be opened")
+	}
+	return file, finfo, nil
+}
+
 func (manager *fileManager) read(request fileRequest) {
 	path, err := normalizeFilePath(request.Path)
 	if err != nil {
 		manager.respond(request, nil, err)
 		return
 	}
-	file, err := os.Open(path)
+	file, info, err := openVerifiedRegularFile(path)
 	if err != nil {
 		manager.respond(request, nil, err)
 		return
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		manager.respond(request, nil, err)
-		return
-	}
-	if info.IsDir() {
-		manager.respond(request, nil, errors.New("path is a directory"))
-		return
-	}
 	offset := int64(fileRequestOffset(request))
 	if offset < 0 {
 		offset = 0
@@ -597,11 +639,23 @@ func (manager *fileManager) read(request fileRequest) {
 	manager.respond(request, payload, nil)
 }
 
-func (manager *fileManager) write(request fileRequest) {
+func (manager *fileManager) write(ctx context.Context, request fileRequest) {
 	path, err := normalizeFilePath(request.Path)
 	if err != nil {
 		manager.respond(request, nil, err)
 		return
+	}
+	if isFilesystemRoot(path) {
+		manager.respond(request, nil, errors.New("filesystem roots cannot be overwritten"))
+		return
+	}
+	if err := validateUploadTarget(path, request.Overwrite); err != nil {
+		manager.respond(request, nil, err)
+		return
+	}
+	var existingPerm fs.FileMode
+	if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() {
+		existingPerm = info.Mode().Perm()
 	}
 	content := []byte(request.Content)
 	if strings.EqualFold(strings.TrimSpace(request.Encoding), "base64") {
@@ -615,7 +669,7 @@ func (manager *fileManager) write(request fileRequest) {
 		manager.respond(request, nil, errors.New("file is too large for a single write"))
 		return
 	}
-	if err := manager.operationContext().Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		manager.respond(request, nil, err)
 		return
 	}
@@ -625,10 +679,28 @@ func (manager *fileManager) write(request fileRequest) {
 		return
 	}
 	if !request.Overwrite {
-		if _, err := os.Lstat(path); err == nil {
-			manager.respond(request, nil, errors.New("file already exists"))
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				manager.respond(request, nil, errors.New("file already exists"))
+				return
+			}
+			manager.respond(request, nil, err)
 			return
 		}
+		if _, err := f.Write(content); err != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			manager.respond(request, nil, err)
+			return
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(path)
+			manager.respond(request, nil, err)
+			return
+		}
+		manager.respond(request, map[string]any{"path": path, "bytes": len(content)}, nil)
+		return
 	}
 	tmp, err := os.CreateTemp(dir, ".lite-write-*")
 	if err != nil {
@@ -638,19 +710,31 @@ func (manager *fileManager) write(request fileRequest) {
 	tmpName := tmp.Name()
 	if _, err = tmp.Write(content); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+		_ = removeFileAllowReadOnly(tmpName)
 		manager.respond(request, nil, err)
 		return
+	}
+	deferReadOnlyPerm := existingPerm != 0 && runtime.GOOS == "windows" && existingPerm&0o200 == 0
+	if existingPerm != 0 && !deferReadOnlyPerm {
+		_ = tmp.Chmod(existingPerm)
 	}
 	if err = tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
+		_ = removeFileAllowReadOnly(tmpName)
 		manager.respond(request, nil, err)
 		return
 	}
-	if err = os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	if err = validateUploadTarget(path, true); err != nil {
+		_ = removeFileAllowReadOnly(tmpName)
 		manager.respond(request, nil, err)
 		return
+	}
+	if err = replaceUploadedFile(tmpName, path, true); err != nil {
+		_ = removeFileAllowReadOnly(tmpName)
+		manager.respond(request, nil, err)
+		return
+	}
+	if deferReadOnlyPerm {
+		_ = os.Chmod(path, existingPerm)
 	}
 	manager.respond(request, map[string]any{"path": path, "bytes": len(content)}, nil)
 }
@@ -703,7 +787,7 @@ func (manager *fileManager) rename(request fileRequest) {
 	manager.respond(request, nil, err)
 }
 
-func (manager *fileManager) copy(request fileRequest) {
+func (manager *fileManager) copy(ctx context.Context, request fileRequest) {
 	source, err := normalizeFilePath(request.Path)
 	if err != nil {
 		manager.respond(request, nil, err)
@@ -711,13 +795,9 @@ func (manager *fileManager) copy(request fileRequest) {
 	}
 	destination, err := normalizeFilePath(request.Destination)
 	if err == nil {
-		err = copyPathCtx(manager.operationContext(), source, destination)
+		err = copyPathCtx(ctx, source, destination)
 	}
 	manager.respond(request, nil, err)
-}
-
-func copyPath(source, destination string) error {
-	return copyPathCtx(context.Background(), source, destination)
 }
 
 func copyPathCtx(ctx context.Context, source, destination string) error {
@@ -811,8 +891,16 @@ func validateCopyDirectory(source string) error {
 		if walkErr != nil {
 			return walkErr
 		}
+		if runtime.GOOS == "windows" {
+			if err := winpath.RejectReparsePoints(current, true); err != nil {
+				return err
+			}
+		}
 		if entry.Type()&os.ModeSymlink != 0 {
 			return errors.New("directories containing symbolic links cannot be copied")
+		}
+		if entry.Type()&fs.ModeIrregular != 0 {
+			return errors.New("directories containing special files cannot be copied")
 		}
 		if !entry.IsDir() && !entry.Type().IsRegular() {
 			return errors.New("directories containing special files cannot be copied")
@@ -822,9 +910,17 @@ func validateCopyDirectory(source string) error {
 }
 
 func copyDirectory(ctx context.Context, source, destination string) (err error) {
-	sourceInfo, err := os.Stat(source)
+	if runtime.GOOS == "windows" {
+		if err := winpath.RejectReparsePoints(source, true); err != nil {
+			return err
+		}
+	}
+	sourceInfo, err := os.Lstat(source)
 	if err != nil {
 		return err
+	}
+	if sourceInfo.Mode()&(os.ModeSymlink|fs.ModeIrregular) != 0 || !sourceInfo.IsDir() {
+		return errors.New("only regular directories can be copied")
 	}
 	if err := os.Mkdir(destination, sourceInfo.Mode().Perm()); err != nil {
 		return err
@@ -842,8 +938,22 @@ func copyDirectory(ctx context.Context, source, destination string) (err error) 
 		if walkErr != nil {
 			return walkErr
 		}
+		if runtime.GOOS == "windows" {
+			if err := winpath.RejectReparsePoints(current, true); err != nil {
+				return err
+			}
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return errors.New("directories containing symbolic links cannot be copied")
+		}
+		if entry.Type()&fs.ModeIrregular != 0 {
+			return errors.New("directories containing special files cannot be copied")
+		}
 		if current == source {
 			return nil
+		}
+		if !entry.IsDir() && !entry.Type().IsRegular() {
+			return errors.New("directories containing special files cannot be copied")
 		}
 		relative, err := filepath.Rel(source, current)
 		if err != nil {
@@ -867,7 +977,7 @@ func copyDirectory(ctx context.Context, source, destination string) (err error) 
 }
 
 func copyRegularFile(ctx context.Context, source, destination string, mode fs.FileMode) (err error) {
-	input, err := os.Open(source)
+	input, _, err := openVerifiedRegularFile(source)
 	if err != nil {
 		return err
 	}
@@ -917,7 +1027,7 @@ func copyWithContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, 
 	}
 }
 
-func (manager *fileManager) remove(request fileRequest) {
+func (manager *fileManager) remove(ctx context.Context, request fileRequest) {
 	path, err := normalizeFilePath(request.Path)
 	if err == nil && isFilesystemRoot(path) {
 		err = errors.New("filesystem roots cannot be deleted")
@@ -930,7 +1040,7 @@ func (manager *fileManager) remove(request fileRequest) {
 		}
 	}
 	if err == nil {
-		if err := manager.operationContext().Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			manager.respond(request, nil, err)
 			return
 		}
@@ -953,19 +1063,14 @@ func newTransferID() (string, error) {
 
 func (manager *fileManager) beginDownloadHandle(request fileRequest) {
 	path, err := normalizeFilePath(request.Path)
+	var file *os.File
 	var info os.FileInfo
 	if err == nil {
-		info, err = os.Lstat(path)
-	}
-	if err == nil && (!info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
-		err = errors.New("only regular files can be downloaded")
+		file, info, err = openVerifiedRegularFile(path)
 	}
 	if err == nil && info.Size() > maxFileTransferSize {
+		_ = file.Close()
 		err = fmt.Errorf("file exceeds the %d byte transfer limit", maxFileTransferSize)
-	}
-	var file *os.File
-	if err == nil {
-		file, err = os.Open(path)
 	}
 	if err != nil {
 		manager.respond(request, nil, err)
@@ -993,11 +1098,17 @@ func (manager *fileManager) beginDownloadHandle(request fileRequest) {
 		manager.respond(request, nil, errors.New("too many concurrent downloads"))
 		return
 	}
-	if existing := manager.downloads[downloadID]; existing != nil {
-		_ = existing.file.Close()
-	}
+	existing := manager.downloads[downloadID]
 	manager.downloads[downloadID] = &downloadHandle{file: file, path: path, size: info.Size()}
 	manager.mu.Unlock()
+	if existing != nil {
+		existing.mu.Lock()
+		if !existing.closed && existing.file != nil {
+			existing.closed = true
+			_ = existing.file.Close()
+		}
+		existing.mu.Unlock()
+	}
 	manager.respond(request, map[string]any{
 		"download_id": downloadID,
 		"path":        path,
@@ -1009,7 +1120,7 @@ func (manager *fileManager) readDownloadHandle(request fileRequest) {
 	manager.mu.Lock()
 	handle := manager.downloads[strings.TrimSpace(request.DownloadID)]
 	manager.mu.Unlock()
-	if handle == nil || handle.file == nil {
+	if handle == nil {
 		manager.respond(request, nil, errors.New("download session not found"))
 		return
 	}
@@ -1021,13 +1132,16 @@ func (manager *fileManager) readDownloadHandle(request fileRequest) {
 	if maxBytes <= 0 || maxBytes > maxFileChunkSize {
 		maxBytes = maxFileChunkSize
 	}
-	if _, err := handle.file.Seek(offset, io.SeekStart); err != nil {
-		manager.respond(request, nil, err)
+	buf := make([]byte, maxBytes)
+	handle.mu.Lock()
+	if handle.closed || handle.file == nil {
+		handle.mu.Unlock()
+		manager.respond(request, nil, errors.New("download session not found"))
 		return
 	}
-	buf := make([]byte, maxBytes)
-	n, err := io.ReadFull(handle.file, buf)
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
+	n, err := handle.file.ReadAt(buf, offset)
+	handle.mu.Unlock()
+	if err == io.EOF {
 		err = nil
 		buf = buf[:n]
 	} else if err != nil {
@@ -1059,9 +1173,12 @@ func (manager *fileManager) closeDownloadHandle(request fileRequest) {
 		manager.respond(request, nil, errors.New("download session not found"))
 		return
 	}
-	if handle.file != nil {
+	handle.mu.Lock()
+	if !handle.closed && handle.file != nil {
+		handle.closed = true
 		_ = handle.file.Close()
 	}
+	handle.mu.Unlock()
 	manager.respond(request, map[string]any{"download_id": downloadID, "closed": true}, nil)
 }
 
@@ -1274,7 +1391,7 @@ func (manager *fileManager) finishUpload(request fileRequest) {
 	defer func() {
 		if cleanup {
 			_ = upload.file.Close()
-			_ = os.Remove(upload.tempPath)
+			_ = removeFileAllowReadOnly(upload.tempPath)
 		}
 	}()
 	if upload.received != upload.expected {
@@ -1285,6 +1402,22 @@ func (manager *fileManager) finishUpload(request fileRequest) {
 	if request.SHA256 != "" && !strings.EqualFold(request.SHA256, actualHash) {
 		manager.respond(request, nil, errors.New("uploaded file checksum mismatch"))
 		return
+	}
+	if err := validateUploadTarget(upload.target, upload.overwrite); err != nil {
+		manager.respond(request, nil, err)
+		return
+	}
+	var targetPerm fs.FileMode
+	deferReadOnlyPerm := false
+	if existingInfo, statErr := os.Lstat(upload.target); statErr == nil && existingInfo.Mode().IsRegular() {
+		targetPerm = existingInfo.Mode().Perm()
+		if runtime.GOOS == "windows" && targetPerm&0o200 == 0 {
+			deferReadOnlyPerm = true
+		} else {
+			_ = upload.file.Chmod(targetPerm)
+		}
+	} else if errors.Is(statErr, os.ErrNotExist) {
+		_ = upload.file.Chmod(0o644)
 	}
 	if err := upload.file.Sync(); err != nil {
 		manager.respond(request, nil, err)
@@ -1302,6 +1435,9 @@ func (manager *fileManager) finishUpload(request fileRequest) {
 		manager.respond(request, nil, err)
 		return
 	}
+	if deferReadOnlyPerm {
+		_ = os.Chmod(upload.target, targetPerm)
+	}
 	cleanup = false
 	manager.respond(request, map[string]any{"sha256": actualHash, "size": upload.received}, nil)
 }
@@ -1316,13 +1452,43 @@ func (manager *fileManager) cancelUpload(request fileRequest) {
 	}
 	upload.mu.Lock()
 	_ = upload.file.Close()
-	_ = os.Remove(upload.tempPath)
+	_ = removeFileAllowReadOnly(upload.tempPath)
 	upload.mu.Unlock()
 	manager.respond(request, nil, nil)
 }
 
+func removeFileAllowReadOnly(path string) error {
+	if path == "" {
+		return nil
+	}
+	var origPerm fs.FileMode
+	var haveOrigPerm bool
+	if runtime.GOOS == "windows" {
+		if info, statErr := os.Lstat(path); statErr == nil {
+			origPerm = info.Mode().Perm()
+			haveOrigPerm = true
+		}
+	}
+	if err := os.Remove(path); err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if runtime.GOOS != "windows" {
+		return err
+	}
+	_ = os.Chmod(path, 0o600)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if haveOrigPerm {
+			_ = os.Chmod(path, origPerm)
+		}
+		return err
+	}
+	return nil
+}
+
 func replaceUploadedFile(tempPath, target string, overwrite bool) error {
-	if !overwrite || runtime.GOOS != "windows" {
+	if !overwrite {
+		return linkOrRenameNewFile(tempPath, target)
+	}
+	if runtime.GOOS != "windows" {
 		return os.Rename(tempPath, target)
 	}
 	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
@@ -1342,11 +1508,16 @@ func replaceUploadedFile(tempPath, target string, overwrite bool) error {
 		restoreErr := os.Rename(backup, target)
 		return errors.Join(err, restoreErr)
 	}
-	_ = os.Remove(backup)
+	_ = removeFileAllowReadOnly(backup)
 	return nil
 }
 
 func validateUploadTarget(target string, overwrite bool) error {
+	if runtime.GOOS == "windows" {
+		if err := winpath.RejectReparsePoints(target, true); err != nil {
+			return err
+		}
+	}
 	info, err := os.Lstat(target)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -1368,16 +1539,11 @@ func (manager *fileManager) download(request fileRequest) {
 	var file *os.File
 	var info os.FileInfo
 	if err == nil {
-		info, err = os.Lstat(path)
-	}
-	if err == nil && (!info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
-		err = errors.New("only regular files can be downloaded")
+		file, info, err = openVerifiedRegularFile(path)
 	}
 	if err == nil && info.Size() > maxFileTransferSize {
+		_ = file.Close()
 		err = fmt.Errorf("file exceeds the %d byte transfer limit", maxFileTransferSize)
-	}
-	if err == nil {
-		file, err = os.Open(path)
 	}
 	if err != nil {
 		_ = manager.writer.writeJSON(map[string]any{

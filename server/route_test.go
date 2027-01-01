@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net"
 	"strings"
 	"testing"
 
@@ -15,27 +16,28 @@ func TestResolveRouteTargetLiteralAddress(t *testing.T) {
 	if _, err := resolveRouteTarget("1.1.1.1", 6); err == nil {
 		t.Fatal("IPv4 literal unexpectedly accepted for IPv6 task")
 	}
+	ip6, err := resolveRouteTarget("[2606:4700:4700::1111]:443", 6)
+	if err != nil || ip6.String() != "2606:4700:4700::1111" {
+		t.Fatalf("resolve IPv6 literal = %v, %v", ip6, err)
+	}
 }
 
-func TestRouteTargetReachedMatchesHopIP(t *testing.T) {
+func TestRouteTargetReachedIPMatchesHopIP(t *testing.T) {
 	hops := []v2.RouteHop{
 		{IP: "192.0.2.1"},
 		{IP: "1.1.1.1"},
 	}
-	if !routeTargetReached(hops, "1.1.1.1", 4) {
+	if !routeTargetReachedIP(hops, net.ParseIP("1.1.1.1")) {
 		t.Fatal("expected target reached")
 	}
-	if routeTargetReached(hops, "8.8.8.8", 4) {
+	if routeTargetReachedIP(hops, net.ParseIP("8.8.8.8")) {
 		t.Fatal("did not expect target reached")
 	}
-	if routeTargetReached([]v2.RouteHop{{IP: "1.1.1.1", Timeout: true}}, "1.1.1.1", 4) {
+	if routeTargetReachedIP([]v2.RouteHop{{IP: "1.1.1.1", Timeout: true}}, net.ParseIP("1.1.1.1")) {
 		t.Fatal("timeout hop should not count as reached")
 	}
-}
-
-func TestRouteResolvedTargetLiteral(t *testing.T) {
-	if got := routeResolvedTarget("1.1.1.1", 4, nil); got != "1.1.1.1" {
-		t.Fatalf("resolved = %q", got)
+	if routeTargetReachedIP(hops, nil) {
+		t.Fatal("nil destination should not count as reached")
 	}
 }
 
