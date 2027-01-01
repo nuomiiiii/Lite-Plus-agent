@@ -19,7 +19,7 @@ The important design split is:
 | `release.yml` | Published GitHub release | Release binary assets | Skips prereleases |
 | `release-docker.yml` | Published GitHub release, manual dispatch | Stable Docker image tags | Skips prerelease release events |
 | `generate-release-notes.yml` | Published GitHub release, manual dispatch | Generated release notes | Skips prerelease release events |
-| `follow-lite-agent.yml` | Manual dispatch only | Merge a new Lite-agent stable tag, bump `lite_plus_agent` by one patch, publish Plus-agent | Ignores Snapshot / prerelease / draft |
+| `follow-lite-agent.yml` | Hourly schedule, manual dispatch | Merge a new Lite-agent stable tag, bump `lite_plus_agent` by one patch, publish Plus-agent | Ignores Snapshot / prerelease / draft |
 
 ## Common Build Conventions
 
@@ -276,7 +276,8 @@ ship Plus-agent with the last segment increased by one (`0.0.0.1` → `0.0.0.2`)
 
 Trigger:
 
-- Manual `workflow_dispatch` only, optionally with `lite_agent_tag`.
+- Hourly cron on `main`.
+- Manual `workflow_dispatch`, optionally with `lite_agent_tag`.
 
 It does not follow Snapshot, prerelease, or draft releases. If
 `plus-baseline.json` `lite_agent` already equals that tag, it exits. Version,
