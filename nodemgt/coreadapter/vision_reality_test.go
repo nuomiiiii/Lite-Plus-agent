@@ -496,7 +496,7 @@ func TestXrayRoutedRealitySOCKSMixedMeter(t *testing.T) {
 		t.Fatal("socks echo")
 	}
 	first := core.TakeSnapshots()
-	if total := totalUser(first, "u1"); total != 62 {
+	if total := totalUser(first, "u1"); total != 124 {
 		t.Fatalf("routed mixed snapshot %d %+v", total, first)
 	}
 	core.AcknowledgeUsage()
@@ -531,7 +531,7 @@ func TestRoutedRealitySocksPayloadMeter(t *testing.T) {
 		t.Run(core.Name(), func(t *testing.T) {
 			defer core.Stop()
 			setForwarding(t, core, obs, routes)
-			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
@@ -550,14 +550,14 @@ func TestRoutedRealitySocksPayloadMeter(t *testing.T) {
 			defer cli.Close()
 			defer conn.Close()
 			if !echoConn(conn, make([]byte, 10)) {
-				t.Fatal("quota 32 should allow echo 10 after initial 1")
+				t.Fatal("quota 64 should allow echo 10 after initial 1")
 			}
 			time.Sleep(30 * time.Millisecond)
 			if dests := drainHits(hits); !containsHost(dests, echo.Addr().String()) {
 				t.Fatalf("relay dests %v want %s", dests, echo.Addr().String())
 			}
 			snaps := core.TakeSnapshots()
-			if n := totalUser(snaps, "u1"); n != 22 {
+			if n := totalUser(snaps, "u1"); n != 44 {
 				t.Fatalf("socks payload snapshot %d %+v", n, snaps)
 			}
 		})
@@ -654,7 +654,7 @@ func TestRoutedRealityVLESSPayloadMeter(t *testing.T) {
 		t.Run(core.Name(), func(t *testing.T) {
 			defer core.Stop()
 			setForwarding(t, core, obs, routes)
-			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
@@ -673,14 +673,14 @@ func TestRoutedRealityVLESSPayloadMeter(t *testing.T) {
 			defer cli.Close()
 			defer conn.Close()
 			if !echoConn(conn, make([]byte, 10)) {
-				t.Fatal("quota 32 should allow echo 10 after initial 1")
+				t.Fatal("quota 64 should allow echo 10 after initial 1")
 			}
 			time.Sleep(30 * time.Millisecond)
 			if dests := drainHits(hits); !containsHost(dests, echo.Addr().String()) {
 				t.Fatalf("vless dests %v want %s", dests, echo.Addr().String())
 			}
 			snaps := core.TakeSnapshots()
-			if n := totalUser(snaps, "u1"); n != 22 {
+			if n := totalUser(snaps, "u1"); n != 44 {
 				t.Fatalf("vless payload snapshot %d %+v", n, snaps)
 			}
 		})
@@ -884,7 +884,7 @@ func TestRoutedRealityVLESSTLSConnects(t *testing.T) {
 		t.Run(core.Name(), func(t *testing.T) {
 			defer core.Stop()
 			setForwarding(t, core, obs, routes)
-			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
@@ -909,7 +909,7 @@ func TestRoutedRealityVLESSTLSConnects(t *testing.T) {
 			if dests := drainHits(hits); !containsHost(dests, echo.Addr().String()) {
 				t.Fatalf("tls dests %v want %s", dests, echo.Addr().String())
 			}
-			if n := totalUser(core.TakeSnapshots(), "u1"); n != 22 {
+			if n := totalUser(core.TakeSnapshots(), "u1"); n != 44 {
 				t.Fatalf("tls vless snapshot %d", n)
 			}
 		})
@@ -1096,7 +1096,7 @@ func TestRoutedRealityVLESSWSPayloadMeter(t *testing.T) {
 		t.Run(core.Name(), func(t *testing.T) {
 			defer core.Stop()
 			setForwarding(t, core, obs, routes)
-			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
@@ -1115,13 +1115,13 @@ func TestRoutedRealityVLESSWSPayloadMeter(t *testing.T) {
 			defer cli.Close()
 			defer conn.Close()
 			if !echoConn(conn, make([]byte, 10)) {
-				t.Fatal("quota 32 should allow echo 10 after initial 1")
+				t.Fatal("quota 64 should allow echo 10 after initial 1")
 			}
 			time.Sleep(30 * time.Millisecond)
 			if dests := drainHits(hits); !containsHost(dests, echo.Addr().String()) {
 				t.Fatalf("ws dests %v want %s", dests, echo.Addr().String())
 			}
-			if n := totalUser(core.TakeSnapshots(), "u1"); n != 22 {
+			if n := totalUser(core.TakeSnapshots(), "u1"); n != 44 {
 				t.Fatalf("ws vless snapshot %d", n)
 			}
 		})
@@ -1154,7 +1154,7 @@ func TestRoutedRealityVLESSWSQueryPath(t *testing.T) {
 		t.Run(core.Name(), func(t *testing.T) {
 			defer core.Stop()
 			setForwarding(t, core, obs, routes)
-			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
@@ -1180,7 +1180,7 @@ func TestRoutedRealityVLESSWSQueryPath(t *testing.T) {
 			if got := drainHits(uris); !containsHost(got, "/audit?token=audit") {
 				t.Fatalf("ws request %v", got)
 			}
-			if n := totalUser(core.TakeSnapshots(), "u1"); n != 22 {
+			if n := totalUser(core.TakeSnapshots(), "u1"); n != 44 {
 				t.Fatalf("ws query snapshot %d", n)
 			}
 		})
@@ -1213,7 +1213,7 @@ func TestRoutedRealityVLESSWSEscapedPath(t *testing.T) {
 		t.Run(core.Name(), func(t *testing.T) {
 			defer core.Stop()
 			setForwarding(t, core, obs, routes)
-			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
@@ -1243,7 +1243,7 @@ func TestRoutedRealityVLESSWSEscapedPath(t *testing.T) {
 			if !containsHost(got, "/%61udit?token=audit") {
 				t.Fatalf("ws request %v", got)
 			}
-			if n := totalUser(core.TakeSnapshots(), "u1"); n != 22 {
+			if n := totalUser(core.TakeSnapshots(), "u1"); n != 44 {
 				t.Fatalf("ws escaped snapshot %d", n)
 			}
 		})
@@ -1284,7 +1284,7 @@ func TestRoutedRealityVLESSTLSOmitsSNI(t *testing.T) {
 		t.Run(core.Name(), func(t *testing.T) {
 			defer core.Stop()
 			setForwarding(t, core, obs, routes)
-			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
@@ -1310,7 +1310,7 @@ func TestRoutedRealityVLESSTLSOmitsSNI(t *testing.T) {
 			if got := drainHits(names); !containsHost(got, "localhost") {
 				t.Fatalf("client hello names %v", got)
 			}
-			if n := totalUser(core.TakeSnapshots(), "u1"); n != 22 {
+			if n := totalUser(core.TakeSnapshots(), "u1"); n != 44 {
 				t.Fatalf("tls default sni snapshot %d", n)
 			}
 		})
@@ -1343,7 +1343,7 @@ func TestRoutedRealityVLESSGRPCPayloadMeter(t *testing.T) {
 		t.Run(core.Name(), func(t *testing.T) {
 			defer core.Stop()
 			setForwarding(t, core, obs, routes)
-			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+			if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 				t.Fatal(err)
 			}
 			port := freePort(t)
@@ -1364,7 +1364,7 @@ func TestRoutedRealityVLESSGRPCPayloadMeter(t *testing.T) {
 				t.Fatal("grpc vless echo")
 			}
 			time.Sleep(30 * time.Millisecond)
-			if n := totalUser(core.TakeSnapshots(), "u1"); n != 22 {
+			if n := totalUser(core.TakeSnapshots(), "u1"); n != 44 {
 				t.Fatalf("grpc vless snapshot %d", n)
 			}
 		})
@@ -1460,7 +1460,7 @@ func TestSingBoxGRPCViaAuthSOCKSMapsUsername(t *testing.T) {
 	core := NewSingBox()
 	defer core.Stop()
 	setForwarding(t, core, obs, routes)
-	if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 32}}); err != nil {
+	if err := core.ApplyUsers([]UserSpec{{ID: "u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 64}}); err != nil {
 		t.Fatal(err)
 	}
 	port := freePort(t)
@@ -1487,7 +1487,7 @@ func TestSingBoxGRPCViaAuthSOCKSMapsUsername(t *testing.T) {
 	if got := drainHits(hits); !containsHost(got, fmt.Sprintf("127.0.0.1:%d", peerPort)) {
 		t.Fatalf("relay targets %v", got)
 	}
-	if n := totalUser(core.TakeSnapshots(), "u1"); n != 22 {
+	if n := totalUser(core.TakeSnapshots(), "u1"); n != 44 {
 		t.Fatalf("grpc via auth socks snapshot %d", n)
 	}
 }
@@ -2197,7 +2197,7 @@ func TestXrayRealitySOCKSMixedMeter(t *testing.T) {
 		t.Fatal("socks echo")
 	}
 	first := core.TakeSnapshots()
-	if total := totalUser(first, "u1"); total != 62 {
+	if total := totalUser(first, "u1"); total != 124 {
 		t.Fatalf("mixed snapshot %d %+v", total, first)
 	}
 	core.AcknowledgeUsage()

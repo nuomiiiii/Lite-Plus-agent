@@ -33,11 +33,12 @@ func TestAccountLinkBytesRateLimitChargesAllBytesAndStopsMidStream(t *testing.T)
 	if elapsed < 400*time.Millisecond {
 		t.Fatalf("rate limit did not throttle: 16000B at 10000B/s took %v", elapsed)
 	}
-	if used := p.quota.Used("rl-user"); used != 16000 {
-		t.Fatalf("quota used = %d, want 16000", used)
+	// Rate limit throttles on 1x payload (16000B), while server-perspective both mode bills 2x (32000B).
+	if used := p.quota.Used("rl-user"); used != 32000 {
+		t.Fatalf("quota used = %d, want 32000", used)
 	}
-	if snapped := totalUser(p.snapshots(), "rl-user"); snapped != 16000 {
-		t.Fatalf("snapshot bytes = %d, want 16000", snapped)
+	if snapped := totalUser(p.snapshots(), "rl-user"); snapped != 32000 {
+		t.Fatalf("snapshot bytes = %d, want 32000", snapped)
 	}
 	p.ack()
 
@@ -87,10 +88,10 @@ func TestPolicySyncPreservesUnackedInFlightBytesAndHandlesReset(t *testing.T) {
 	p := newPolicyEngine()
 	u := UserSpec{ID: "inflight-u", UUID: vlessAlice, Password: "pw", QuotaBytes: 1000, UsedBytes: 200}
 	p.sync([]UserSpec{u}, nil)
-	if got, ok := p.takeBytes("inflight-u", 350, nil); !ok || got != 350 {
+	if got, ok := p.takeBytes("inflight-u", 175, nil); !ok || got != 175 {
 		t.Fatalf("takeBytes = %d, %v", got, ok)
 	}
-	// Periodic snapshot arrives before FlushUsage acked the 350 bytes (Master still says UsedBytes=200).
+	// Periodic snapshot arrives before FlushUsage acked the 350 billed bytes (175 payload * 2 in both mode; Master still says UsedBytes=200).
 	p.sync([]UserSpec{u}, nil)
 	if got := p.quota.Used("inflight-u"); got != 550 {
 		t.Fatalf("unacked bytes lost on sync: quota.Used = %d, want 550", got)
@@ -99,7 +100,7 @@ func TestPolicySyncPreservesUnackedInFlightBytesAndHandlesReset(t *testing.T) {
 		t.Fatalf("room = %d, want 450", room)
 	}
 
-	// Flush + Ack sends 350 to Master (Master now has 550).
+	// Flush + Ack sends 350 billed bytes to Master (Master now has 550).
 	snaps := p.snapshots()
 	if got := totalUser(snaps, "inflight-u"); got != 350 {
 		t.Fatalf("snapshot = %d, want 350", got)
@@ -111,26 +112,26 @@ func TestPolicySyncPreservesUnackedInFlightBytesAndHandlesReset(t *testing.T) {
 		t.Fatalf("after ack + master sync: quota.Used = %d, want 550", got)
 	}
 
-	// Monthly traffic reset on Master sets UsedBytes = 0 while 45 unsent bytes are in-flight -> Used = 45!
+	// Monthly traffic reset on Master sets UsedBytes = 0 while 45 payload bytes (90 billed) are in-flight -> Used = 90!
 	if got, ok := p.takeBytes("inflight-u", 45, nil); !ok || got != 45 {
 		t.Fatalf("takeBytes 45 = %d, %v", got, ok)
 	}
 	u.UsedBytes = 0
 	p.sync([]UserSpec{u}, nil)
-	if got := p.quota.Used("inflight-u"); got != 45 {
-		t.Fatalf("after monthly reset with 45B unacked: quota.Used = %d, want 45", got)
+	if got := p.quota.Used("inflight-u"); got != 90 {
+		t.Fatalf("after monthly reset with 90B unacked: quota.Used = %d, want 90", got)
 	}
-	if room := p.quota.Room("inflight-u"); room != 955 {
-		t.Fatalf("after monthly reset with 45B unacked: room = %d, want 955", room)
+	if room := p.quota.Room("inflight-u"); room != 910 {
+		t.Fatalf("after monthly reset with 90B unacked: room = %d, want 910", room)
 	}
 	_ = p.snapshots()
-	p.ackUser("inflight-u", 45)
+	p.ackUser("inflight-u", 90)
 
 	// Cycle reset + Master received batch B=600 when prev UsedBytes was 950 (600 >= 950/2!):
 	u.UsedBytes = 950
 	p.sync([]UserSpec{u}, nil)
-	if got, ok := p.takeBytes("inflight-u", 50, nil); !ok || got != 50 {
-		t.Fatalf("takeBytes 50 = %d, %v", got, ok)
+	if got, ok := p.takeBytes("inflight-u", 25, nil); !ok || got != 25 {
+		t.Fatalf("takeBytes 25 = %d, %v", got, ok)
 	}
 	_ = p.snapshots()
 	p.ackUser("inflight-u", 50)
@@ -551,9 +552,9 @@ func TestDualCoreSharedQuotaPreservesPeerUnackedBytes(t *testing.T) {
 	if err := sb.ApplyUsers(users); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate 400 unacked bytes recorded on Xray's policyEngine:
+	// Simulate 200 payload bytes (400 billed in server-perspective both mode) on Xray's policyEngine:
 	xrRaw := xr.(*xrayCore)
-	if got, ok := xrRaw.policy.takeBytes("shared-q-u1", 400, nil); !ok || got != 400 {
+	if got, ok := xrRaw.policy.takeBytes("shared-q-u1", 200, nil); !ok || got != 200 {
 		t.Fatalf("xray takeBytes = %d, %v", got, ok)
 	}
 	// Now sing-box runs ApplyUsers with Master's UsedBytes still 100 -> must NOT wipe Xray's 400 unacked bytes!
@@ -905,16 +906,16 @@ func TestAuditV2DiscardUsageByLoginAndHTTPHeaderMeter(t *testing.T) {
 	pe := newPolicyEngine()
 	u := UserSpec{ID: "u1", UUID: "alice", Username: "alice", Password: "pw", QuotaBytes: 1000, UsedBytes: 0}
 	pe.sync([]UserSpec{u}, nil)
-	got, exhausted, ok := pe.takeBytesEx("u1", 1000, nil)
-	if !ok || got != 1000 || !exhausted {
-		t.Fatalf("expected quota exhaustion on 1000B: got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	got, exhausted, ok := pe.takeBytesEx("u1", 500, nil)
+	if !ok || got != 500 || !exhausted {
+		t.Fatalf("expected quota exhaustion on 500B payload (1000B server both): got=%d exhausted=%v ok=%v", got, exhausted, ok)
 	}
 	pe.discardUser("u1")
 	if snaps := pe.snapshots(); len(snaps) != 0 {
 		t.Fatalf("expected 0 snapshots after discardUser, got %+v", snaps)
 	}
 	pe.sync([]UserSpec{u}, nil)
-	if _, _, ok := pe.takeBytesEx("u1", 500, nil); !ok {
+	if _, _, ok := pe.takeBytesEx("u1", 250, nil); !ok {
 		t.Fatal("u1 remained blocked after discardUser + reset sync")
 	}
 

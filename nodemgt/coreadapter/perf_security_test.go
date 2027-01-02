@@ -182,11 +182,11 @@ func TestFrontSessionIDsAreUnique(t *testing.T) {
 func TestPolicyEngineAtomicCountersMatchSnapshotsAndAck(t *testing.T) {
 	p := newPolicyEngine()
 	p.sync([]UserSpec{{ID: "fast-u1", UUID: vlessAlice, Password: "pw", QuotaBytes: 1000}}, nil)
-	if !p.accountLinkBytes("fast-u1", 400) {
-		t.Fatal("first 400 bytes should pass")
+	if !p.accountLinkBytes("fast-u1", 200) {
+		t.Fatal("first 200 payload bytes (400 billed) should pass")
 	}
-	if !p.accountLinkBytes("fast-u1", 600) {
-		t.Fatal("exact remaining 600 bytes should pass")
+	if !p.accountLinkBytes("fast-u1", 300) {
+		t.Fatal("exact remaining 300 payload bytes (600 billed) should pass")
 	}
 	if !p.userBlocked("fast-u1") {
 		t.Fatal("exact quota exhaustion must deny user")

@@ -17,51 +17,78 @@ import (
 func TestPolicyEngineDirectionalAccounting(t *testing.T) {
 	p := newPolicyEngine()
 	p.sync([]UserSpec{
-		{ID: "u-both", QuotaBytes: 1000, TrafficMode: TrafficModeBoth},
+		{ID: "u-both", QuotaBytes: 1500, TrafficMode: TrafficModeBoth},
 		{ID: "u-down", QuotaBytes: 1000, TrafficMode: TrafficModeDown},
 		{ID: "u-up", QuotaBytes: 1000, TrafficMode: TrafficModeUp},
+		{ID: "u-odd", QuotaBytes: 1001, TrafficMode: TrafficModeBoth},
 	}, nil)
 
-	// Both: up + down both count.
-	if got, exhausted, ok := p.takeBytesDirEx("u-both", 300, trafficDirUp, nil); !ok || exhausted || got != 300 {
+	// Server-perspective: forwarding N payload bytes in either client direction
+	// generates N bytes server RX (down) + N bytes server TX (up).
+	// Both mode bills 2*N (server TX + RX): (300 + 400) payload => 1400 billed, 700 up, 700 down.
+	if got, exhausted, ok := p.takeBytesEx("u-both", 300, nil); !ok || exhausted || got != 300 {
 		t.Fatalf("u-both up: got=%d exhausted=%v ok=%v", got, exhausted, ok)
 	}
-	if got, exhausted, ok := p.takeBytesDirEx("u-both", 400, trafficDirDown, nil); !ok || exhausted || got != 400 {
+	if got, exhausted, ok := p.takeBytesEx("u-both", 400, nil); !ok || exhausted || got != 400 {
 		t.Fatalf("u-both down: got=%d exhausted=%v ok=%v", got, exhausted, ok)
 	}
 
-	// Down-only: huge upload does NOT consume quota or usage; download does.
-	if got, exhausted, ok := p.takeBytesDirEx("u-down", 5000, trafficDirUp, nil); !ok || exhausted || got != 5000 {
-		t.Fatalf("u-down up should pass uncounted: got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	// Down mode (server inbound RX only): bills 1*N for every forwarded byte.
+	// 200 (client->target) + 600 (target->client) => 800 billed, 800 up, 800 down.
+	if got, exhausted, ok := p.takeBytesEx("u-down", 200, nil); !ok || exhausted || got != 200 {
+		t.Fatalf("u-down up: got=%d exhausted=%v ok=%v", got, exhausted, ok)
 	}
-	if got, exhausted, ok := p.takeBytesDirEx("u-down", 600, trafficDirDown, nil); !ok || exhausted || got != 600 {
+	if got, exhausted, ok := p.takeBytesEx("u-down", 600, nil); !ok || exhausted || got != 600 {
 		t.Fatalf("u-down down: got=%d exhausted=%v ok=%v", got, exhausted, ok)
 	}
 
-	// Up-only: huge download does NOT consume quota or usage; upload does.
-	if got, exhausted, ok := p.takeBytesDirEx("u-up", 5000, trafficDirDown, nil); !ok || exhausted || got != 5000 {
-		t.Fatalf("u-up down should pass uncounted: got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	// Up mode (server outbound TX only): bills 1*N for every forwarded byte.
+	// 500 (target->client) + 250 (client->target) => 750 billed, 750 up, 750 down.
+	if got, exhausted, ok := p.takeBytesEx("u-up", 500, nil); !ok || exhausted || got != 500 {
+		t.Fatalf("u-up down: got=%d exhausted=%v ok=%v", got, exhausted, ok)
 	}
-	if got, exhausted, ok := p.takeBytesDirEx("u-up", 250, trafficDirUp, nil); !ok || exhausted || got != 250 {
+	if got, exhausted, ok := p.takeBytesEx("u-up", 250, nil); !ok || exhausted || got != 250 {
 		t.Fatalf("u-up up: got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	}
+
+	// Odd quota (1001B) in both mode allows exactly 500 payload bytes (1000 billed) and exhausts cleanly.
+	if got, exhausted, ok := p.takeBytesEx("u-odd", 600, nil); !ok || !exhausted || got != 500 {
+		t.Fatalf("u-odd down: got=%d exhausted=%v ok=%v, want 500 true true", got, exhausted, ok)
+	}
+	if _, exhausted, ok := p.takeBytesEx("u-odd", 1, nil); ok || !exhausted {
+		t.Fatalf("u-odd post-exhaustion: exhausted=%v ok=%v, want true false", exhausted, ok)
+	}
+	// userLive / HasQuotaRoom must agree with ConsumeUnits on odd 1B remainder.
+	zeroMult := 0.0
+	if userLive(UserSpec{ID: "u-odd-both", QuotaBytes: 1001, UsedBytes: 1000, TrafficMode: TrafficModeBoth}) {
+		t.Fatal("userLive must treat 1000/1001 in both mode (factor 2) as exhausted")
+	}
+	if !userLive(UserSpec{ID: "u-odd-up", QuotaBytes: 1001, UsedBytes: 1000, TrafficMode: TrafficModeUp}) {
+		t.Fatal("userLive must allow 1000/1001 in up mode (factor 1)")
+	}
+	if !userLive(UserSpec{ID: "u-odd-free", QuotaBytes: 1001, UsedBytes: 1000, TrafficMode: TrafficModeBoth, TrafficMultiplier: &zeroMult}) {
+		t.Fatal("userLive must allow 1000/1001 when traffic multiplier is 0x")
 	}
 
 	byID := map[string]Snapshot{}
 	for _, snap := range p.snapshots() {
 		byID[snap.UserID] = snap
 	}
-	if got := byID["u-both"]; got.Bytes != 700 || got.UpBytes != 300 || got.DownBytes != 400 {
-		t.Fatalf("u-both expected bytes=700 up=300 down=400, got %+v", got)
+	if got := byID["u-both"]; got.Bytes != 1400 || got.UpBytes != 700 || got.DownBytes != 700 {
+		t.Fatalf("u-both expected bytes=1400 up=700 down=700, got %+v", got)
 	}
-	if got := byID["u-down"]; got.Bytes != 600 || got.UpBytes != 5000 || got.DownBytes != 600 {
-		t.Fatalf("u-down expected bytes=600 up=5000 down=600, got %+v", got)
+	if got := byID["u-down"]; got.Bytes != 800 || got.UpBytes != 800 || got.DownBytes != 800 {
+		t.Fatalf("u-down expected bytes=800 up=800 down=800, got %+v", got)
 	}
-	if got := byID["u-up"]; got.Bytes != 250 || got.UpBytes != 250 || got.DownBytes != 5000 {
-		t.Fatalf("u-up expected bytes=250 up=250 down=5000, got %+v", got)
+	if got := byID["u-up"]; got.Bytes != 750 || got.UpBytes != 750 || got.DownBytes != 750 {
+		t.Fatalf("u-up expected bytes=750 up=750 down=750, got %+v", got)
+	}
+	if got := byID["u-odd"]; got.Bytes != 1000 || got.UpBytes != 500 || got.DownBytes != 500 {
+		t.Fatalf("u-odd expected bytes=1000 up=500 down=500, got %+v", got)
 	}
 
 	// Acking a split snapshot via ackUserTuple drains all 3 dimensions cleanly.
-	if ab, au, ad := p.ackUserTuple("u-down", 600, 5000, 600); ab != 600 || au != 5000 || ad != 600 {
+	if ab, au, ad := p.ackUserTuple("u-down", 800, 800, 800); ab != 800 || au != 800 || ad != 800 {
 		t.Fatalf("ackUserTuple u-down got (%d,%d,%d)", ab, au, ad)
 	}
 	for _, snap := range p.snapshots() {
@@ -70,12 +97,27 @@ func TestPolicyEngineDirectionalAccounting(t *testing.T) {
 		}
 	}
 
-	// Once u-down exhausts download quota, upload MUST also be blocked.
-	if got, exhausted, ok := p.takeBytesDirEx("u-down", 400, trafficDirDown, nil); !ok || !exhausted || got != 400 {
-		t.Fatalf("u-down exhausting down: got=%d exhausted=%v ok=%v", got, exhausted, ok)
+	// Once u-down exhausts remaining 200B quota, further traffic in either direction is blocked.
+	if got, exhausted, ok := p.takeBytesEx("u-down", 200, nil); !ok || !exhausted || got != 200 {
+		t.Fatalf("u-down exhausting: got=%d exhausted=%v ok=%v", got, exhausted, ok)
 	}
-	if _, exhausted, ok := p.takeBytesDirEx("u-down", 10, trafficDirUp, nil); ok || !exhausted {
-		t.Fatalf("u-down exhausted must block uncounted direction too: exhausted=%v ok=%v", exhausted, ok)
+	if _, exhausted, ok := p.takeBytesEx("u-down", 10, nil); ok || !exhausted {
+		t.Fatalf("u-down exhausted must block subsequent traffic: exhausted=%v ok=%v", exhausted, ok)
+	}
+
+	// Switching u-odd from both -> down while 500B payload (1000B billed in both) is still
+	// unacked must recompute effective unacked as 500B (< 1001B) and immediately unblock!
+	p.sync([]UserSpec{
+		{ID: "u-odd", QuotaBytes: 1001, UsedBytes: 0, TrafficMode: TrafficModeDown},
+	}, nil)
+	if p.userBlocked("u-odd") {
+		t.Fatal("u-odd must unblock immediately when mode switches both->down with 500B unacked payload")
+	}
+	if got := p.quota.Used("u-odd"); got != 500 {
+		t.Fatalf("u-odd effective unacked after both->down sync = %d, want 500", got)
+	}
+	if got, exhausted, ok := p.takeBytesEx("u-odd", 100, nil); !ok || exhausted || got != 100 {
+		t.Fatalf("u-odd post-switch takeBytesEx(100) = (%d, %v, %v), want (100, false, true)", got, exhausted, ok)
 	}
 }
 
@@ -121,11 +163,14 @@ func runAsymmetricExchange(t *testing.T, conn net.Conn, uploadLen, downloadLen i
 	}
 }
 
-func meteredBytesForUser(core Core, userID string) int64 {
-	var total int64
+func meteredSnapshotForUser(core Core, userID string) Snapshot {
+	var total Snapshot
+	total.UserID = userID
 	for _, snap := range core.TakeSnapshots() {
 		if snap.UserID == userID {
-			total += snap.Bytes
+			total.Bytes += snap.Bytes
+			total.UpBytes += snap.UpBytes
+			total.DownBytes += snap.DownBytes
 		}
 	}
 	core.AcknowledgeUsage()
@@ -136,6 +181,7 @@ func TestDirectionalMeteringEndToEndAcrossCores(t *testing.T) {
 	const (
 		uploadLen   = 512
 		downloadLen = 16384
+		forwarded   = uploadLen + downloadLen
 	)
 	target := startAsymmetricTarget(t, uploadLen, downloadLen)
 	defer target.Close()
@@ -148,12 +194,11 @@ func TestDirectionalMeteringEndToEndAcrossCores(t *testing.T) {
 		inbounds := []InboundSpec{{ID: "s1", Core: "sing-box", Listen: "127.0.0.1", Port: port, Protocol: "socks"}}
 		for _, tc := range []struct {
 			mode   string
-			minExp int64
-			maxExp int64
+			factor int64
 		}{
-			{TrafficModeDown, downloadLen, downloadLen + 1024},
-			{TrafficModeUp, uploadLen, uploadLen + 1024},
-			{TrafficModeBoth, uploadLen + downloadLen, uploadLen + downloadLen + 1024},
+			{TrafficModeDown, 1},
+			{TrafficModeUp, 1},
+			{TrafficModeBoth, 2},
 		} {
 			uid := "pf-" + tc.mode
 			if err := core.ApplyUsers([]UserSpec{{
@@ -175,9 +220,14 @@ func TestDirectionalMeteringEndToEndAcrossCores(t *testing.T) {
 			runAsymmetricExchange(t, c, uploadLen, downloadLen)
 			// Brief pause for splice goroutines to finish accounting.
 			time.Sleep(50 * time.Millisecond)
-			got := meteredBytesForUser(core, uid)
-			if got < tc.minExp || got > tc.maxExp {
-				t.Fatalf("policy-front mode=%s: metered=%d want [%d, %d]", tc.mode, got, tc.minExp, tc.maxExp)
+			got := meteredSnapshotForUser(core, uid)
+			minDir := int64(forwarded)
+			maxDir := int64(forwarded + 1024)
+			if got.UpBytes < minDir || got.UpBytes > maxDir || got.DownBytes != got.UpBytes {
+				t.Fatalf("policy-front mode=%s: dir=(up=%d,down=%d) want equal in [%d, %d]", tc.mode, got.UpBytes, got.DownBytes, minDir, maxDir)
+			}
+			if got.Bytes != got.UpBytes*tc.factor {
+				t.Fatalf("policy-front mode=%s: billed=%d want %d*%d", tc.mode, got.Bytes, got.UpBytes, tc.factor)
 			}
 		}
 	})
@@ -207,12 +257,11 @@ func TestDirectionalMeteringEndToEndAcrossCores(t *testing.T) {
 			}}
 			for _, tc := range []struct {
 				mode   string
-				minExp int64
-				maxExp int64
+				factor int64
 			}{
-				{TrafficModeDown, downloadLen, downloadLen + 2048},
-				{TrafficModeUp, uploadLen, uploadLen + 2048},
-				{TrafficModeBoth, uploadLen + downloadLen, uploadLen + downloadLen + 2048},
+				{TrafficModeDown, 1},
+				{TrafficModeUp, 1},
+				{TrafficModeBoth, 2},
 			} {
 				uid := "ss-" + coreName + "-" + tc.mode
 				userPass := "pw-" + tc.mode
@@ -243,9 +292,14 @@ func TestDirectionalMeteringEndToEndAcrossCores(t *testing.T) {
 				}
 				runAsymmetricExchange(t, c, uploadLen, downloadLen)
 				time.Sleep(80 * time.Millisecond)
-				got := meteredBytesForUser(core, uid)
-				if got < tc.minExp || got > tc.maxExp {
-					t.Fatalf("%s mode=%s: metered=%d want [%d, %d]", coreName, tc.mode, got, tc.minExp, tc.maxExp)
+				got := meteredSnapshotForUser(core, uid)
+				minDir := int64(forwarded)
+				maxDir := int64(forwarded + 2048)
+				if got.UpBytes < minDir || got.UpBytes > maxDir || got.DownBytes != got.UpBytes {
+					t.Fatalf("%s mode=%s: dir=(up=%d,down=%d) want equal in [%d, %d]", coreName, tc.mode, got.UpBytes, got.DownBytes, minDir, maxDir)
+				}
+				if got.Bytes != got.UpBytes*tc.factor {
+					t.Fatalf("%s mode=%s: billed=%d want %d*%d", coreName, tc.mode, got.Bytes, got.UpBytes, tc.factor)
 				}
 			}
 		})

@@ -410,7 +410,7 @@ func TestXrayMixedSOCKSAndTLSMeter(t *testing.T) {
 		t.Fatal("socks echo")
 	}
 	first := core.TakeSnapshots()
-	if total := totalUser(first, "u1"); total != 62 {
+	if total := totalUser(first, "u1"); total != 124 {
 		t.Fatalf("mixed snapshot %d %+v", total, first)
 	}
 	core.AcknowledgeUsage()

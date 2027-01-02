@@ -78,11 +78,11 @@ func TestPolicySnapshotsExcludeStaticInboundAccounts(t *testing.T) {
 		t.Fatalf("takeBytes http-acct = %d, %v", got, ok)
 	}
 	snaps := p.snapshots()
-	if len(snaps) != 1 || snaps[0].UserID != "u1" || snaps[0].Bytes != 128 {
+	if len(snaps) != 1 || snaps[0].UserID != "u1" || snaps[0].Bytes != 256 || snaps[0].UpBytes != 128 || snaps[0].DownBytes != 128 {
 		t.Fatalf("snapshots must exclude static inbound accounts, got %+v", snaps)
 	}
-	unacked := p.unackedMap()
-	if len(unacked) != 1 || unacked["u1"] != 128 {
-		t.Fatalf("unackedMap must not accumulate static inbound accounts, got %+v", unacked)
+	unacked := p.unackedTripleMap()
+	if len(unacked) != 1 || unacked["u1"].billed != 256 || unacked["u1"].up != 128 || unacked["u1"].down != 128 {
+		t.Fatalf("unackedTripleMap must not accumulate static inbound accounts, got %+v", unacked)
 	}
 }

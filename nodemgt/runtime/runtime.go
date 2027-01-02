@@ -147,16 +147,33 @@ type opLog struct {
 	Applied             map[string]int `json:"applied"`
 }
 
+const usageAccountingScopeServer = "server"
+
 type pendingUsageItem struct {
-	UserID    string  `json:"user_id"`
-	Bytes     int64   `json:"bytes"`
-	UpBytes   int64   `json:"up_bytes,omitempty"`
-	DownBytes int64   `json:"down_bytes,omitempty"`
-	ResetGen  *uint64 `json:"reset_gen,omitempty"`
+	UserID          string  `json:"user_id"`
+	Bytes           int64   `json:"bytes"`
+	UpBytes         int64   `json:"up_bytes,omitempty"`
+	DownBytes       int64   `json:"down_bytes,omitempty"`
+	AccountingScope string  `json:"accounting_scope,omitempty"`
+	ResetGen        *uint64 `json:"reset_gen,omitempty"`
 }
 
 func (item pendingUsageItem) hasUsage() bool {
 	return item.Bytes > 0 || item.UpBytes > 0 || item.DownBytes > 0
+}
+
+func (item pendingUsageItem) effectiveBytesForMode(mode string) int64 {
+	if item.AccountingScope == usageAccountingScopeServer && (item.UpBytes > 0 || item.DownBytes > 0) {
+		switch coreadapter.NormalizeTrafficMode(mode) {
+		case coreadapter.TrafficModeDown:
+			return max(item.DownBytes, 0)
+		case coreadapter.TrafficModeUp:
+			return max(item.UpBytes, 0)
+		default:
+			return quota.SatAdd(item.UpBytes, item.DownBytes)
+		}
+	}
+	return max(item.Bytes, 0)
 }
 
 type pendingUsage struct {
@@ -182,13 +199,13 @@ func mergeUsageItems(snaps []coreadapter.Snapshot) []pendingUsageItem {
 		}
 		cur := byUser[snap.UserID]
 		if snap.Bytes > 0 {
-			cur.bytes += snap.Bytes
+			cur.bytes = quota.SatAdd(cur.bytes, snap.Bytes)
 		}
 		if snap.UpBytes > 0 {
-			cur.up += snap.UpBytes
+			cur.up = quota.SatAdd(cur.up, snap.UpBytes)
 		}
 		if snap.DownBytes > 0 {
-			cur.down += snap.DownBytes
+			cur.down = quota.SatAdd(cur.down, snap.DownBytes)
 		}
 		byUser[snap.UserID] = cur
 	}
@@ -196,11 +213,16 @@ func mergeUsageItems(snaps []coreadapter.Snapshot) []pendingUsageItem {
 	items := make([]pendingUsageItem, 0, len(order))
 	for _, id := range order {
 		t := byUser[id]
+		scope := ""
+		if t.up > 0 || t.down > 0 {
+			scope = usageAccountingScopeServer
+		}
 		items = append(items, pendingUsageItem{
-			UserID:    id,
-			Bytes:     t.bytes,
-			UpBytes:   t.up,
-			DownBytes: t.down,
+			UserID:          id,
+			Bytes:           t.bytes,
+			UpBytes:         t.up,
+			DownBytes:       t.down,
+			AccountingScope: scope,
 		})
 	}
 	return items
@@ -853,7 +875,7 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 					delete(r.denied, spec.ID)
 				}
 			}
-			hasQuotaRoom := spec.QuotaBytes <= 0 || spec.UsedBytes < spec.QuotaBytes
+			hasQuotaRoom := spec.HasQuotaRoom()
 			if _, ok := r.quotaDenied[spec.ID]; ok {
 				if mode == snapInternalReload {
 					spec.Disabled = true
@@ -1225,13 +1247,15 @@ func (r *Runtime) commitSentUsageItem(batchID string, item pendingUsageItem) {
 		r.usageSync[item.UserID] = st
 	}
 	var mult float64 = 1
+	mode := coreadapter.TrafficModeBoth
 	for i := range r.users {
 		if r.users[i].ID == item.UserID {
 			mult = r.users[i].EffectiveTrafficMultiplier()
+			mode = r.users[i].EffectiveTrafficMode()
 			break
 		}
 	}
-	billed := quota.ScaleBytes(item.Bytes, mult)
+	billed := quota.ScaleBytes(item.effectiveBytesForMode(mode), mult)
 	if billed > 0 {
 		st.InFlight = append(st.InFlight, sentUsageBatch{
 			BatchID: batchID,
@@ -1324,9 +1348,8 @@ func (r *Runtime) applyFlushedUsageItem(item pendingUsageItem) {
 	}
 	for i := range r.users {
 		if r.users[i].ID == item.UserID {
-			r.users[i].UsedBytes += item.Bytes
-			limit := r.users[i].QuotaBytes
-			if limit > 0 && r.users[i].UsedBytes >= limit {
+			r.users[i].UsedBytes = quota.SatAdd(r.users[i].UsedBytes, item.Bytes)
+			if !r.users[i].HasQuotaRoom() {
 				r.users[i].Disabled = true
 				r.quotaDenied[item.UserID] = struct{}{}
 				exhausted = true
@@ -1371,7 +1394,7 @@ func (r *Runtime) enforcePendingQuota(pending *pendingUsage, batchGen map[string
 		r.quotaDenied = map[string]struct{}{}
 	}
 	for _, item := range pending.Items {
-		if item.UserID == "" || item.Bytes <= 0 || coreadapter.IsInboundAccountID(item.UserID) {
+		if item.UserID == "" || !item.hasUsage() || coreadapter.IsInboundAccountID(item.UserID) {
 			continue
 		}
 		if r.itemSupersededLocked(pending.BatchID, item.UserID, item.ResetGen, batchGen) {
@@ -1380,8 +1403,9 @@ func (r *Runtime) enforcePendingQuota(pending *pendingUsage, batchGen map[string
 		for i := range r.users {
 			if r.users[i].ID == item.UserID {
 				limit := r.users[i].QuotaBytes
-				billed := quota.ScaleBytes(item.Bytes, r.users[i].EffectiveTrafficMultiplier())
-				if limit > 0 && r.users[i].UsedBytes+billed >= limit {
+				mode := r.users[i].EffectiveTrafficMode()
+				billed := quota.ScaleBytes(item.effectiveBytesForMode(mode), r.users[i].EffectiveTrafficMultiplier())
+				if !quota.HasUnitRoom(limit, quota.SatAdd(r.users[i].UsedBytes, billed), r.users[i].EffectiveTrafficMultiplier(), r.users[i].ServerTrafficFactor()) {
 					r.users[i].Disabled = true
 					if _, already := r.quotaDenied[item.UserID]; !already {
 						r.quotaDenied[item.UserID] = struct{}{}
@@ -1469,6 +1493,13 @@ func (r *Runtime) FlushUsage() {
 			}
 			continue
 		}
+		reportBytes := item.Bytes
+		for j := range r.users {
+			if r.users[j].ID == item.UserID {
+				reportBytes = item.effectiveBytesForMode(r.users[j].EffectiveTrafficMode())
+				break
+			}
+		}
 		r.sendingBatchID = pending.BatchID
 		r.sendingUserID = item.UserID
 		r.sendingRawBytes = item.Bytes
@@ -1480,7 +1511,7 @@ func (r *Runtime) FlushUsage() {
 		if send != nil {
 			payload := map[string]any{
 				"user_id":  item.UserID,
-				"bytes":    item.Bytes,
+				"bytes":    reportBytes,
 				"batch_id": pending.BatchID,
 			}
 			if item.UpBytes > 0 {
@@ -1488,6 +1519,9 @@ func (r *Runtime) FlushUsage() {
 			}
 			if item.DownBytes > 0 {
 				payload["down_bytes"] = item.DownBytes
+			}
+			if item.AccountingScope != "" {
+				payload["accounting_scope"] = item.AccountingScope
 			}
 			if item.ResetGen != nil {
 				payload["reset_gen"] = *item.ResetGen

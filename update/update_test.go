@@ -18,8 +18,8 @@ import (
 )
 
 func TestDefaultUpdateRepo(t *testing.T) {
-	if CurrentVersion != "0.2.5.1" {
-		t.Fatalf("CurrentVersion = %q, want 0.2.5.1", CurrentVersion)
+	if CurrentVersion != "0.2.5.2" {
+		t.Fatalf("CurrentVersion = %q, want 0.2.5.2", CurrentVersion)
 	}
 	if Repo != "nuomiiiii/Lite-Plus-agent" {
 		t.Fatalf("Repo = %q, want %q", Repo, "nuomiiiii/Lite-Plus-agent")

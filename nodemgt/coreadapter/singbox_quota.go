@@ -58,9 +58,8 @@ func (t *quotaTracker) RoutedConnection(ctx context.Context, conn net.Conn, meta
 	}
 	stop := make(chan struct{})
 	wc := &quotaCloseConn{quotaCloseState: quotaCloseState{stop: stop}}
-	upCount := quotaCount(t.policy, userID, trafficDirUp, wc, stop)
-	downCount := quotaCount(t.policy, userID, trafficDirDown, wc, stop)
-	wc.Conn = bufio.NewCounterConn(conn, []N.CountFunc{upCount}, []N.CountFunc{downCount})
+	count := quotaCount(t.policy, userID, wc, stop)
+	wc.Conn = bufio.NewCounterConn(conn, []N.CountFunc{count}, []N.CountFunc{count})
 	t.bindCloseTracking(userID, conn, wc, &wc.quotaCloseState)
 	return wc
 }
@@ -75,9 +74,8 @@ func (t *quotaTracker) RoutedPacketConnection(ctx context.Context, conn N.Packet
 	}
 	stop := make(chan struct{})
 	wc := &quotaClosePacketConn{quotaCloseState: quotaCloseState{stop: stop}}
-	upCount := quotaCount(t.policy, userID, trafficDirUp, wc, stop)
-	downCount := quotaCount(t.policy, userID, trafficDirDown, wc, stop)
-	wc.PacketConn = bufio.NewCounterPacketConn(conn, []N.CountFunc{upCount}, []N.CountFunc{downCount})
+	count := quotaCount(t.policy, userID, wc, stop)
+	wc.PacketConn = bufio.NewCounterPacketConn(conn, []N.CountFunc{count}, []N.CountFunc{count})
 	t.bindCloseTracking(userID, conn, wc, &wc.quotaCloseState)
 	return wc
 }
@@ -93,7 +91,7 @@ func (t *quotaTracker) meterUser(metadata adapter.InboundContext) string {
 	return t.policy.knownUserIDForInbound(metadata.Inbound, metadata.User)
 }
 
-func quotaCount(policy *policyEngine, userID string, dir trafficDir, closer io.Closer, stop <-chan struct{}) N.CountFunc {
+func quotaCount(policy *policyEngine, userID string, closer io.Closer, stop <-chan struct{}) N.CountFunc {
 	var once sync.Once
 	return func(n int64) {
 		if n <= 0 || policy == nil {
@@ -102,7 +100,7 @@ func quotaCount(policy *policyEngine, userID string, dir trafficDir, closer io.C
 		if n > int64(math.MaxInt) {
 			n = int64(math.MaxInt)
 		}
-		if !policy.accountLinkBytesDirContext(userID, int(n), dir, stop) {
+		if !policy.accountLinkBytesContext(userID, int(n), stop) {
 			once.Do(func() {
 				if closer != nil {
 					_ = closer.Close()

@@ -14,8 +14,8 @@ func TestSnapshotAckKeepsBytesAfterCapture(t *testing.T) {
 		t.Fatal("first 10")
 	}
 	first := p.snapshots()
-	if totalSnap(first) != 10 {
-		t.Fatalf("first %d", totalSnap(first))
+	if totalSnap(first) != 20 {
+		t.Fatalf("first %d want 20", totalSnap(first))
 	}
 	if _, ok := p.takeBytes("u1", 20, nil); !ok {
 		t.Fatal("between")
@@ -25,8 +25,8 @@ func TestSnapshotAckKeepsBytesAfterCapture(t *testing.T) {
 		t.Fatal("after ack")
 	}
 	next := p.snapshots()
-	if totalSnap(next) != 50 {
-		t.Fatalf("next %d want 50", totalSnap(next))
+	if totalSnap(next) != 100 {
+		t.Fatalf("next %d want 100", totalSnap(next))
 	}
 }
 
@@ -38,17 +38,17 @@ func TestSnapshotRetryBeforeAck(t *testing.T) {
 	}
 	first := p.snapshots()
 	retry := p.snapshots()
-	if totalSnap(first) != 20 || totalSnap(retry) != 20 {
-		t.Fatalf("first %d retry %d", totalSnap(first), totalSnap(retry))
+	if totalSnap(first) != 40 || totalSnap(retry) != 40 {
+		t.Fatalf("first %d retry %d want 40", totalSnap(first), totalSnap(retry))
 	}
 	if _, ok := p.takeBytes("u1", 20, nil); !ok {
 		t.Fatal("gap")
 	}
-	if totalSnap(p.snapshots()) != 20 {
+	if totalSnap(p.snapshots()) != 40 {
 		t.Fatal("retry should keep captured watermark")
 	}
 	p.ack()
-	if totalSnap(p.snapshots()) != 20 {
+	if totalSnap(p.snapshots()) != 40 {
 		t.Fatal("bytes after failed persist should remain")
 	}
 }
@@ -59,7 +59,7 @@ func TestIdleSnapshotEmptyAfterAck(t *testing.T) {
 	if _, ok := p.takeBytes("u1", 20, nil); !ok {
 		t.Fatal("seed")
 	}
-	if totalSnap(p.snapshots()) != 20 {
+	if totalSnap(p.snapshots()) != 40 {
 		t.Fatal("first")
 	}
 	p.ack()
@@ -74,10 +74,10 @@ func TestSharedQuotaAcrossEngines(t *testing.T) {
 	users := []UserSpec{{ID: "u1", UUID: "alice", Password: "pw", QuotaBytes: 100}}
 	a.sync(users, nil)
 	b.sync(users, nil)
-	if _, ok := a.takeBytes("u1", 80, nil); !ok {
+	if _, ok := a.takeBytes("u1", 40, nil); !ok {
 		t.Fatal("first engine")
 	}
-	_, _ = b.takeBytes("u1", 80, nil)
+	_, _ = b.takeBytes("u1", 40, nil)
 	if _, ok := b.takeBytes("u1", 1, nil); ok {
 		t.Fatal("second engine should share quota")
 	}

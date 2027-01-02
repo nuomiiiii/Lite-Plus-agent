@@ -73,8 +73,8 @@ func TestQuotaTrackerMetersCoreOwnedConn(t *testing.T) {
 			t.Fatalf("read: %v", err)
 		}
 	}
-	if got := totalUser(p.snapshots(), "u1"); got != 32 {
-		t.Fatalf("metered bytes = %d, want 32", got)
+	if got := totalUser(p.snapshots(), "u1"); got != 64 {
+		t.Fatalf("metered bytes = %d, want 64", got)
 	}
 	_ = conn.Close()
 }

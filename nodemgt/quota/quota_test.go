@@ -119,3 +119,80 @@ func TestLedgerOverflowAndFractionalSmallChunks(t *testing.T) {
 		t.Fatalf("0.01x used=%d want 2", l.Used("tiny-chunks"))
 	}
 }
+
+func TestLedgerConsumeUnitsAndRoomUnits(t *testing.T) {
+	l := New()
+
+	// Odd quota (1001B) with unitBytes=2 (server-perspective both mode):
+	// RoomUnits is 500; consuming 600 payload units allows 500 units (1000 raw bytes)
+	// and marks quota exhausted because remaining 1 raw byte < 2.
+	l.ConfigureWithMultiplier("odd-both", 1001, 0, 1.0)
+	if got := l.RoomUnits("odd-both", 2); got != 500 {
+		t.Fatalf("odd-both RoomUnits = %d, want 500", got)
+	}
+	allowed, exhausted, ok := l.ConsumeUnits("odd-both", 600, 2)
+	if !ok || !exhausted || allowed != 500 {
+		t.Fatalf("odd-both ConsumeUnits(600, 2) = (%d, %v, %v), want (500, true, true)", allowed, exhausted, ok)
+	}
+	if used := l.Used("odd-both"); used != 1000 {
+		t.Fatalf("odd-both used = %d, want 1000", used)
+	}
+	if got := l.RoomUnits("odd-both", 2); got != 0 {
+		t.Fatalf("odd-both remaining RoomUnits = %d, want 0", got)
+	}
+	if allowed, exhausted, ok := l.ConsumeUnits("odd-both", 1, 2); ok || !exhausted || allowed != 0 {
+		t.Fatalf("odd-both post-exhaustion = (%d, %v, %v), want (0, true, false)", allowed, exhausted, ok)
+	}
+
+	// 2x multiplier with unitBytes=2: 1000B quota allows 250 payload units (500 raw -> 1000 billed).
+	l.ConfigureWithMultiplier("mult2-both", 1000, 0, 2.0)
+	if got := l.RoomUnits("mult2-both", 2); got != 250 {
+		t.Fatalf("mult2-both RoomUnits = %d, want 250", got)
+	}
+	allowed, exhausted, ok = l.ConsumeUnits("mult2-both", 200, 2)
+	if !ok || exhausted || allowed != 200 {
+		t.Fatalf("mult2-both ConsumeUnits(200, 2) = (%d, %v, %v), want (200, false, true)", allowed, exhausted, ok)
+	}
+	allowed, exhausted, ok = l.ConsumeUnits("mult2-both", 100, 2)
+	if !ok || !exhausted || allowed != 50 {
+		t.Fatalf("mult2-both ConsumeUnits(100, 2) = (%d, %v, %v), want (50, true, true)", allowed, exhausted, ok)
+	}
+	if used := l.Used("mult2-both"); used != 1000 {
+		t.Fatalf("mult2-both used = %d, want 1000", used)
+	}
+
+	// 0.01x multiplier with unitBytes=2: 2B quota allows 100 payload units (200 raw * 0.01 = 2B).
+	l.ConfigureWithMultiplier("tiny-both", 2, 0, 0.01)
+	var units int64
+	for i := 0; i < 200; i++ {
+		got, ex, ok := l.ConsumeUnits("tiny-both", 1, 2)
+		if !ok {
+			break
+		}
+		units += got
+		if ex {
+			break
+		}
+	}
+	if units != 100 || l.Used("tiny-both") != 2 {
+		t.Fatalf("tiny-both units=%d used=%d, want 100, 2", units, l.Used("tiny-both"))
+	}
+
+	// Unlimited and 0x free quota report RoomUnits=-1 and do not exhaust.
+	l.ConfigureWithMultiplier("unlim-both", 0, 0, 1.0)
+	if got := l.RoomUnits("unlim-both", 2); got != -1 {
+		t.Fatalf("unlim-both RoomUnits = %d, want -1", got)
+	}
+	allowed, exhausted, ok = l.ConsumeUnits("unlim-both", 123, 2)
+	if !ok || exhausted || allowed != 123 || l.Used("unlim-both") != 246 {
+		t.Fatalf("unlim-both = (%d, %v, %v) used=%d", allowed, exhausted, ok, l.Used("unlim-both"))
+	}
+	l.ConfigureWithMultiplier("free-both", 1000, 100, 0)
+	if got := l.RoomUnits("free-both", 2); got != -1 {
+		t.Fatalf("free-both RoomUnits = %d, want -1", got)
+	}
+	allowed, exhausted, ok = l.ConsumeUnits("free-both", 5000, 2)
+	if !ok || exhausted || allowed != 5000 || l.Used("free-both") != 100 {
+		t.Fatalf("free-both = (%d, %v, %v) used=%d", allowed, exhausted, ok, l.Used("free-both"))
+	}
+}

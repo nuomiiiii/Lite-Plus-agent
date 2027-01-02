@@ -423,7 +423,7 @@ func TestQuotaExhaustedUserStaysBlockedAcrossRestartUntilToppedUp(t *testing.T) 
 			}},
 			"users": []any{
 				map[string]any{
-					"id": "u-qexhaust", "status": "active", "quota_bytes": 40, "used_bytes": 0, "inbound_ids": []string{"socks"},
+					"id": "u-qexhaust", "status": "active", "quota_bytes": 80, "used_bytes": 0, "inbound_ids": []string{"socks"},
 					"credentials": []any{map[string]any{"uuid": "q-alice", "secret": "pw1", "enabled": true}},
 				},
 				map[string]any{

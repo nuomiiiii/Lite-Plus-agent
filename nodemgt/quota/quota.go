@@ -179,14 +179,18 @@ func (l *Ledger) Prune(keep map[string]struct{}) {
 	l.mu.Unlock()
 }
 
-func addSaturated(cur, delta int64) int64 {
-	if delta <= 0 {
-		return cur
+// SatAdd adds two non-negative int64 values, saturating at math.MaxInt64.
+func SatAdd(a, b int64) int64 {
+	if a <= 0 {
+		return max(b, 0)
 	}
-	if delta > math.MaxInt64-cur {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt64-b {
 		return math.MaxInt64
 	}
-	return cur + delta
+	return a + b
 }
 
 func (l *Ledger) Add(userID string, n int64) (used, limit int64, ok bool) {
@@ -203,7 +207,7 @@ func (l *Ledger) Add(userID string, n int64) (used, limit int64, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.limit <= 0 {
-		e.used = addSaturated(e.used, ScaleBytes(n, e.mult))
+		e.used = SatAdd(e.used, ScaleBytes(n, e.mult))
 		return e.used, 0, true
 	}
 	if e.used >= e.limit {
@@ -227,15 +231,31 @@ func (l *Ledger) Add(userID string, n int64) (used, limit int64, ok bool) {
 // It returns the allowed raw byte count, whether the quota is now exhausted,
 // and whether any bytes were permitted.
 func (l *Ledger) Consume(userID string, maxRaw int64) (allowed int64, exhausted bool, ok bool) {
-	if maxRaw <= 0 {
+	return l.ConsumeUnits(userID, maxRaw, 1)
+}
+
+// ConsumeUnits atomically charges up to maxUnits payload units where each unit
+// bills unitBytes raw bytes against the user's quota (e.g. unitBytes=2 for
+// server-perspective bidirectional accounting, unitBytes=1 for unidirectional).
+// It returns the allowed unit count, whether fewer than one unit of quota
+// remains, and whether at least one unit was permitted.
+func (l *Ledger) ConsumeUnits(userID string, maxUnits, unitBytes int64) (allowedUnits int64, exhausted bool, ok bool) {
+	if maxUnits <= 0 {
 		return 0, false, true
+	}
+	if unitBytes <= 0 {
+		unitBytes = 1
 	}
 	e := l.getOrCreate(userID)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.limit <= 0 {
-		e.used = addSaturated(e.used, ScaleBytes(maxRaw, e.mult))
-		return maxRaw, false, true
+		rawCharge := int64(math.MaxInt64)
+		if maxUnits <= math.MaxInt64/unitBytes {
+			rawCharge = maxUnits * unitBytes
+		}
+		e.used = SatAdd(e.used, ScaleBytes(rawCharge, e.mult))
+		return maxUnits, false, true
 	}
 	room := e.limit - e.used
 	if room <= 0 {
@@ -243,37 +263,35 @@ func (l *Ledger) Consume(userID string, maxRaw int64) (allowed int64, exhausted 
 	}
 	units := multiplierUnits(e.mult)
 	if units == 0 {
-		return maxRaw, false, true
+		return maxUnits, false, true
 	}
-	take := maxRaw
+	var rawRoom int64
 	if units == multBasis {
-		if take > room {
-			take = room
-		}
-		if e.frac > 0 && take == room {
-			take--
+		rawRoom = room
+		if e.frac > 0 && rawRoom > 0 {
+			rawRoom--
 		}
 	} else {
-		rawRoom := maxRawForRoom(room, e.frac, units)
-		if rawRoom <= 0 {
-			return 0, true, false
-		}
-		if take > rawRoom {
-			take = rawRoom
-		}
+		rawRoom = maxRawForRoom(room, e.frac, units)
 	}
-	if take <= 0 {
+	unitRoom := rawRoom / unitBytes
+	if unitRoom <= 0 {
 		return 0, true, false
 	}
-	delta, rem := mulDivCap(uint64(take), units, e.frac, multBasis)
+	takeUnits := maxUnits
+	if takeUnits > unitRoom {
+		takeUnits = unitRoom
+	}
+	rawCharge := takeUnits * unitBytes
+	delta, rem := mulDivCap(uint64(rawCharge), units, e.frac, multBasis)
 	if delta > room {
 		return 0, true, false
 	}
 	e.frac = rem
 	e.used += delta
 	remRoom := e.limit - e.used
-	nowExhausted := remRoom <= 0 || maxRawForRoom(remRoom, e.frac, units) <= 0
-	return take, nowExhausted, true
+	nowExhausted := remRoom <= 0 || maxRawForRoom(remRoom, e.frac, units)/unitBytes <= 0
+	return takeUnits, nowExhausted, true
 }
 
 func (l *Ledger) Used(userID string) int64 {
@@ -311,6 +329,40 @@ func (l *Ledger) Room(userID string) int64 {
 		return room
 	}
 	return maxRawForRoom(room, e.frac, units)
+}
+
+// RoomUnits returns how many unitBytes-sized payload units fit in the user's
+// remaining quota, or -1 if the user has unlimited or free (0x) quota.
+func (l *Ledger) RoomUnits(userID string, unitBytes int64) int64 {
+	if unitBytes <= 0 {
+		unitBytes = 1
+	}
+	rawRoom := l.Room(userID)
+	if rawRoom < 0 {
+		return -1
+	}
+	return rawRoom / unitBytes
+}
+
+// HasUnitRoom reports whether a user with the given quota limit, billed used
+// bytes, multiplier, and per-unit byte charge still has room for at least one
+// payload unit (matching Ledger.RoomUnits != 0).
+func HasUnitRoom(limit, used int64, multiplier float64, unitBytes int64) bool {
+	if limit <= 0 {
+		return true
+	}
+	room := limit - used
+	if room <= 0 {
+		return false
+	}
+	units := multiplierUnits(multiplier)
+	if units == 0 {
+		return true
+	}
+	if unitBytes <= 0 {
+		unitBytes = 1
+	}
+	return maxRawForRoom(room, 0, units)/unitBytes > 0
 }
 
 func (l *Ledger) Snapshot() map[string]int64 {

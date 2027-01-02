@@ -44,17 +44,9 @@ type RouteSpec struct {
 }
 
 const (
-	TrafficModeBoth = "both"
-	TrafficModeDown = "down"
-	TrafficModeUp   = "up"
-)
-
-type trafficDir uint8
-
-const (
-	trafficDirBoth trafficDir = iota
-	trafficDirUp
-	trafficDirDown
+	TrafficModeBoth = "both" // Server-perspective bidirectional: server outbound (TX) + inbound (RX) = 2x forwarded payload
+	TrafficModeDown = "down" // Server-perspective unidirectional: server inbound (RX) only = 1x forwarded payload
+	TrafficModeUp   = "up"   // Server-perspective unidirectional: server outbound (TX) only = 1x forwarded payload
 )
 
 func NormalizeTrafficMode(mode string) string {
@@ -98,18 +90,23 @@ func (u UserSpec) EffectiveTrafficMode() string {
 	return NormalizeTrafficMode(u.TrafficMode)
 }
 
-func (u UserSpec) CountsTrafficDir(dir trafficDir) bool {
-	if dir == trafficDirBoth {
-		return true
-	}
+// ServerTrafficFactor returns how many server-side bytes are billed per 1 byte
+// of forwarded proxy payload. Forwarding 1 byte generates 1 byte of server
+// inbound (RX) and 1 byte of server outbound (TX):
+//   - both: 2 (server outbound + server inbound)
+//   - up:   1 (server outbound only)
+//   - down: 1 (server inbound only)
+func (u UserSpec) ServerTrafficFactor() int64 {
 	switch u.EffectiveTrafficMode() {
-	case TrafficModeDown:
-		return dir == trafficDirDown
-	case TrafficModeUp:
-		return dir == trafficDirUp
+	case TrafficModeDown, TrafficModeUp:
+		return 1
 	default:
-		return true
+		return 2
 	}
+}
+
+func (u UserSpec) HasQuotaRoom() bool {
+	return quota.HasUnitRoom(u.QuotaBytes, u.UsedBytes, u.EffectiveTrafficMultiplier(), u.ServerTrafficFactor())
 }
 
 type Snapshot struct {
@@ -162,7 +159,7 @@ func userLive(u UserSpec) bool {
 	if u.CredExpiresAt != nil && !u.CredExpiresAt.After(time.Now().UTC()) {
 		return false
 	}
-	if u.QuotaBytes > 0 && u.UsedBytes >= u.QuotaBytes {
+	if !u.HasQuotaRoom() {
 		return false
 	}
 	return true

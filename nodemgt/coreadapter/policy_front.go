@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -344,23 +345,50 @@ func (t usageTriple) sub(acked usageTriple) usageTriple {
 	}
 }
 
+func (t usageTriple) add(other usageTriple) usageTriple {
+	return usageTriple{
+		billed: quota.SatAdd(t.billed, other.billed),
+		up:     quota.SatAdd(t.up, other.up),
+		down:   quota.SatAdd(t.down, other.down),
+	}
+}
+
+func (t usageTriple) effectiveForMode(mode string) int64 {
+	if t.up > 0 || t.down > 0 {
+		switch NormalizeTrafficMode(mode) {
+		case TrafficModeDown:
+			return max(t.down, 0)
+		case TrafficModeUp:
+			return max(t.up, 0)
+		default:
+			return quota.SatAdd(t.up, t.down)
+		}
+	}
+	return max(t.billed, 0)
+}
+
 func (t usageTriple) hasAny() bool {
 	return t.billed > 0 || t.up > 0 || t.down > 0
 }
 
-func recordDirUsage(ctr *usageCounter, n int64, dir trafficDir, billed bool) {
-	if ctr == nil || n <= 0 {
+// recordServerUsage records forwarded proxy payload from the server NIC
+// perspective: every forwarded payload byte enters the server once (down/RX)
+// and leaves the server once (up/TX), while billed tracks payloadBytes*factor
+// (2*payload in both mode, 1*payload in up or down mode).
+func recordServerUsage(ctr *usageCounter, payloadBytes, factor int64) {
+	if ctr == nil || payloadBytes <= 0 {
 		return
 	}
-	if billed {
-		ctr.billed.Add(n)
+	if factor <= 0 {
+		factor = 1
 	}
-	switch dir {
-	case trafficDirUp:
-		ctr.up.Add(n)
-	case trafficDirDown:
-		ctr.down.Add(n)
+	billedBytes := int64(math.MaxInt64)
+	if payloadBytes <= math.MaxInt64/factor {
+		billedBytes = payloadBytes * factor
 	}
+	ctr.billed.Add(billedBytes)
+	ctr.up.Add(payloadBytes)
+	ctr.down.Add(payloadBytes)
 }
 
 type policyUserState struct {
@@ -468,23 +496,23 @@ func (s *sharedExec) clearRole(role string, p *policyEngine) {
 	s.mu.Unlock()
 }
 
-func (s *sharedExec) peerUnackedMapLocked(self *policyEngine) map[string]int64 {
+func (s *sharedExec) peerUnackedMapLocked(self *policyEngine) map[string]usageTriple {
 	if s == nil {
 		return nil
 	}
-	var total map[string]int64
+	var total map[string]usageTriple
 	for _, peer := range s.byRole {
 		if peer == nil || peer == self {
 			continue
 		}
-		for id, n := range peer.unackedMap() {
-			if n <= 0 {
+		for id, d := range peer.unackedTripleMap() {
+			if !d.hasAny() {
 				continue
 			}
 			if total == nil {
-				total = map[string]int64{}
+				total = map[string]usageTriple{}
 			}
-			total[id] += n
+			total[id] = total[id].add(d)
 		}
 	}
 	return total
@@ -642,33 +670,29 @@ func (p *policyEngine) currentDialStack() string {
 	return p.dialStack
 }
 
-func (p *policyEngine) unackedBytesLocked(userID string) int64 {
+func (p *policyEngine) unackedTripleLocked(userID string) usageTriple {
 	if p == nil || userID == "" {
-		return 0
+		return usageTriple{}
 	}
 	ctr := p.usedCtr[userID]
 	if ctr == nil {
-		return 0
+		return usageTriple{}
 	}
-	unacked := ctr.billed.Load() - p.acked[userID].billed
-	if unacked < 0 {
-		return 0
-	}
-	return unacked
+	return ctr.load().sub(p.acked[userID])
 }
 
-func (p *policyEngine) unackedMap() map[string]int64 {
+func (p *policyEngine) unackedTripleMap() map[string]usageTriple {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	out := map[string]int64{}
+	out := map[string]usageTriple{}
 	for id := range p.usedCtr {
 		if IsInboundAccountID(id) {
 			continue
 		}
-		if d := p.unackedBytesLocked(id); d > 0 {
+		if d := p.unackedTripleLocked(id); d.hasAny() {
 			out[id] = d
 		}
 	}
@@ -724,7 +748,7 @@ func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
 		p.exec.mu.Lock()
 		defer p.exec.mu.Unlock()
 	}
-	var peerUnacked map[string]int64
+	var peerUnacked map[string]usageTriple
 	if p.exec != nil {
 		peerUnacked = p.exec.peerUnackedMapLocked(p)
 	}
@@ -747,7 +771,8 @@ func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
 			p.byUUID[strings.ToLower(id)] = u
 		}
 		mult := u.EffectiveTrafficMultiplier()
-		effectiveUsed := u.UsedBytes + quota.ScaleBytes(p.unackedBytesLocked(u.ID)+peerUnacked[u.ID], mult)
+		unacked := p.unackedTripleLocked(u.ID).add(peerUnacked[u.ID]).effectiveForMode(u.EffectiveTrafficMode())
+		effectiveUsed := quota.SatAdd(u.UsedBytes, quota.ScaleBytes(unacked, mult))
 		p.quota.ConfigureWithMultiplier(u.ID, u.QuotaBytes, effectiveUsed, mult)
 		p.limit.Configure(u.ID, u.RateLimitBps)
 		ctr := p.counterLocked(u.ID)
@@ -767,7 +792,7 @@ func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
 			used:       ctr,
 			inboundSet: inSet,
 		}
-		quotaFull := u.QuotaBytes > 0 && effectiveUsed >= u.QuotaBytes
+		quotaFull := u.QuotaBytes > 0 && p.quota.RoomUnits(u.ID, u.ServerTrafficFactor()) == 0
 		if quotaFull {
 			p.denied[u.ID] = struct{}{}
 		}
@@ -1097,15 +1122,23 @@ func (p *policyEngine) presence() []Presence {
 }
 
 func (p *policyEngine) takeBytes(userID string, n int, stop <-chan struct{}) (int, bool) {
-	got, _, ok := p.takeBytesDirEx(userID, n, trafficDirBoth, stop)
+	got, _, ok := p.takeBytesEx(userID, n, stop)
 	return got, ok
 }
 
-func (p *policyEngine) takeBytesEx(userID string, n int, stop <-chan struct{}) (int, bool, bool) {
-	return p.takeBytesDirEx(userID, n, trafficDirBoth, stop)
+func (p *policyEngine) quotaExhausted(userID string) bool {
+	st := p.lookupState(userID)
+	factor := int64(2)
+	if st != nil {
+		if st.staticAcct {
+			return p.quota.Room(userID) == 0
+		}
+		factor = st.spec.ServerTrafficFactor()
+	}
+	return p.quota.RoomUnits(userID, factor) == 0
 }
 
-func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop <-chan struct{}) (int, bool, bool) {
+func (p *policyEngine) takeBytesEx(userID string, n int, stop <-chan struct{}) (int, bool, bool) {
 	if n <= 0 {
 		return 0, false, true
 	}
@@ -1113,14 +1146,11 @@ func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop
 	if st == nil || st.isBlocked() {
 		return 0, false, false
 	}
-	if st.staticAcct || !st.spec.CountsTrafficDir(dir) {
+	if st.staticAcct {
 		if p.quota.Room(userID) == 0 {
 			return 0, true, false
 		}
 		if !p.limit.Has(userID) {
-			if !st.staticAcct {
-				recordDirUsage(st.used, int64(n), dir, false)
-			}
 			return n, false, true
 		}
 		got := p.limit.Wait(userID, n, stop)
@@ -1134,26 +1164,24 @@ func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop
 		if p.quota.Room(userID) == 0 {
 			return 0, true, false
 		}
-		if !cur.staticAcct {
-			recordDirUsage(cur.used, int64(got), dir, false)
-		}
 		return got, false, true
 	}
+	factor := st.spec.ServerTrafficFactor()
 	if !p.limit.Has(userID) {
-		allowed, exhausted, ok := p.quota.Consume(userID, int64(n))
+		allowed, exhausted, ok := p.quota.ConsumeUnits(userID, int64(n), factor)
 		if !ok || allowed <= 0 {
 			return 0, exhausted, false
 		}
-		recordDirUsage(st.used, allowed, dir, true)
+		recordServerUsage(st.used, allowed, factor)
 		return int(allowed), exhausted, true
 	}
-	room := p.quota.Room(userID)
-	if room == 0 {
+	roomUnits := p.quota.RoomUnits(userID, factor)
+	if roomUnits == 0 {
 		return 0, true, false
 	}
 	want := n
-	if room > 0 && int64(want) > room {
-		want = int(room)
+	if roomUnits > 0 && int64(want) > roomUnits {
+		want = int(roomUnits)
 	}
 	got := p.limit.Wait(userID, want, stop)
 	if got <= 0 {
@@ -1163,11 +1191,12 @@ func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop
 	if cur == nil || cur.isBlocked() {
 		return 0, false, false
 	}
-	allowed, exhausted, ok := p.quota.Consume(userID, int64(got))
+	factor = cur.spec.ServerTrafficFactor()
+	allowed, exhausted, ok := p.quota.ConsumeUnits(userID, int64(got), factor)
 	if !ok || allowed <= 0 {
 		return 0, exhausted, false
 	}
-	recordDirUsage(cur.used, allowed, dir, true)
+	recordServerUsage(cur.used, allowed, factor)
 	return int(allowed), exhausted, true
 }
 
@@ -2518,7 +2547,6 @@ func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec
 			reqWriter = &policyMeterWriter{
 				w:      backend,
 				userID: spec.ID,
-				dir:    trafficDirUp,
 				policy: policy,
 				stop:   reqStop,
 			}
@@ -2569,14 +2597,13 @@ func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec
 		})
 		defer untrackResp()
 	}
-	policyCopy(client, br, spec.ID, trafficDirDown, policy, stop)
+	policyCopy(client, br, spec.ID, policy, stop)
 	closeStop()
 }
 
 type policyMeterWriter struct {
 	w         io.Writer
 	userID    string
-	dir       trafficDir
 	policy    *policyEngine
 	stop      <-chan struct{}
 	exhausted bool
@@ -2589,7 +2616,7 @@ func (w *policyMeterWriter) Write(p []byte) (int, error) {
 			w.policy.deny(w.userID)
 			return total, io.ErrShortWrite
 		}
-		allowed, exhausted, ok := w.policy.takeBytesDirEx(w.userID, len(p), w.dir, w.stop)
+		allowed, exhausted, ok := w.policy.takeBytesEx(w.userID, len(p), w.stop)
 		if !ok || allowed <= 0 {
 			if exhausted {
 				w.policy.deny(w.userID)
@@ -3437,11 +3464,11 @@ func splicePolicy(client, backend net.Conn, cr, br io.Reader, userID string, pol
 	}
 	done := make(chan struct{}, 2)
 	go func() {
-		policyCopy(backend, cr, userID, trafficDirUp, policy, stop)
+		policyCopy(backend, cr, userID, policy, stop)
 		done <- struct{}{}
 	}()
 	go func() {
-		policyCopy(client, br, userID, trafficDirDown, policy, stop)
+		policyCopy(client, br, userID, policy, stop)
 		done <- struct{}{}
 	}()
 	<-done
@@ -3451,7 +3478,7 @@ func splicePolicy(client, backend net.Conn, cr, br io.Reader, userID string, pol
 	<-done
 }
 
-func policyCopy(dst io.Writer, src io.Reader, userID string, dir trafficDir, policy *policyEngine, stop <-chan struct{}) {
+func policyCopy(dst io.Writer, src io.Reader, userID string, policy *policyEngine, stop <-chan struct{}) {
 	bp := copyBufPool.Get().(*[]byte)
 	buf := *bp
 	defer copyBufPool.Put(bp)
@@ -3460,7 +3487,7 @@ func policyCopy(dst io.Writer, src io.Reader, userID string, dir trafficDir, pol
 		if n > 0 {
 			off := 0
 			for off < n {
-				got, exhausted, ok := policy.takeBytesDirEx(userID, n-off, dir, stop)
+				got, exhausted, ok := policy.takeBytesEx(userID, n-off, stop)
 				if !ok || got <= 0 {
 					if exhausted {
 						policy.deny(userID)

@@ -116,8 +116,8 @@ func TestMeteredDispatchKeepsPipeReaderAndCountsBothDirections(t *testing.T) {
 			got += snap.Bytes
 		}
 	}
-	if got != int64(len("up-bytes")+len("down-byte")) {
-		t.Fatalf("accounted %d, want %d", got, len("up-bytes")+len("down-byte"))
+	if got != 2*int64(len("up-bytes")+len("down-byte")) {
+		t.Fatalf("accounted %d, want %d", got, 2*(len("up-bytes")+len("down-byte")))
 	}
 }
 
@@ -164,8 +164,8 @@ func TestDispatchLinkMetersPipeReaderAndSurvivesDownlinkHalfClose(t *testing.T) 
 	if total != len(payload) {
 		t.Fatalf("uplink read after downlink half-close = %d, want %d", total, len(payload))
 	}
-	if snapped := totalUser(p.snapshots(), "quota-halfclose"); snapped != int64(len(payload)) {
-		t.Fatalf("metered pipe reader bytes = %d, want %d", snapped, len(payload))
+	if snapped := totalUser(p.snapshots(), "quota-halfclose"); snapped != 2*int64(len(payload)) {
+		t.Fatalf("metered pipe reader bytes = %d, want %d", snapped, 2*len(payload))
 	}
 }
 

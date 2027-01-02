@@ -73,8 +73,8 @@ func TestFlushUsageRecoversAfterPendingWriteFailure(t *testing.T) {
 	for _, n := range sent {
 		total += n
 	}
-	if total != 40 {
-		t.Fatalf("sent %+v total %d want 40", sent, total)
+	if total != 80 {
+		t.Fatalf("sent %+v total %d want 80", sent, total)
 	}
 }
 
@@ -148,15 +148,15 @@ func TestFlushUsageMergesDualCoreAndKeepsGap(t *testing.T) {
 		return nil
 	})
 	rt.FlushUsage()
-	if len(batches) != 1 || batches[0] != 60 {
-		t.Fatalf("merged batch %+v want [60]", batches)
+	if len(batches) != 1 || batches[0] != 120 {
+		t.Fatalf("merged batch %+v want [120]", batches)
 	}
 	if err := echoN(conns[0], 30); err != nil {
 		t.Fatal(err)
 	}
 	rt.FlushUsage()
-	if len(batches) != 2 || batches[1] != 100 {
-		t.Fatalf("gap batch %+v want [60 100]", batches)
+	if len(batches) != 2 || batches[1] != 200 {
+		t.Fatalf("gap batch %+v want [120 200]", batches)
 	}
 	rt.FlushUsage()
 	if len(batches) != 2 {
@@ -356,11 +356,11 @@ func TestApplySnapshotStagesUsersOnceAndPerItemAckPreventsDoubleCount(t *testing
 			"inbounds": []any{map[string]any{"id": "socks", "core": "xray", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{
 				map[string]any{
-					"id": "ack-u1", "status": "active", "quota_bytes": 100, "used_bytes": 0, "inbound_ids": []string{"socks"},
+					"id": "ack-u1", "status": "active", "quota_bytes": 200, "used_bytes": 0, "inbound_ids": []string{"socks"},
 					"credentials": []any{map[string]any{"uuid": "ack-alice", "secret": "pw", "enabled": true}},
 				},
 				map[string]any{
-					"id": "ack-u2", "status": "active", "quota_bytes": 100, "used_bytes": 0, "inbound_ids": []string{"socks"},
+					"id": "ack-u2", "status": "active", "quota_bytes": 200, "used_bytes": 0, "inbound_ids": []string{"socks"},
 					"credentials": []any{map[string]any{"uuid": "ack-bob", "secret": "pw", "enabled": true}},
 				},
 			},
@@ -415,8 +415,8 @@ func TestApplySnapshotStagesUsersOnceAndPerItemAckPreventsDoubleCount(t *testing
 		t.Fatalf("expected deterministic flush order [ack-u1 ack-u2], got %v", sentOrder)
 	}
 
-	// Now Master sends syncQuota where ack-u1's UsedBytes is 60 (Master received ack-u1's 60 bytes!).
-	// Because ack-u1 was already acked per-item despite ack-u2 failing, ack-u1 MUST still have 40 bytes of quota room (NOT 60+60=120 >= 100 blocked!).
+	// Now Master sends syncQuota where ack-u1's UsedBytes is 120 (Master received ack-u1's 120 billed bytes!).
+	// Because ack-u1 was already acked per-item despite ack-u2 failing, ack-u1 MUST still have 80 bytes of quota room (NOT 120+120=240 >= 200 blocked!).
 	rt.HandleControl(map[string]any{
 		"operation_id": "sync-after-partial",
 		"kind":         "syncQuota",
@@ -424,11 +424,11 @@ func TestApplySnapshotStagesUsersOnceAndPerItemAckPreventsDoubleCount(t *testing
 			"inbounds": []any{map[string]any{"id": "socks", "core": "xray", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{
 				map[string]any{
-					"id": "ack-u1", "status": "active", "quota_bytes": 100, "used_bytes": 60, "inbound_ids": []string{"socks"},
+					"id": "ack-u1", "status": "active", "quota_bytes": 200, "used_bytes": 120, "inbound_ids": []string{"socks"},
 					"credentials": []any{map[string]any{"uuid": "ack-alice", "secret": "pw", "enabled": true}},
 				},
 				map[string]any{
-					"id": "ack-u2", "status": "active", "quota_bytes": 100, "used_bytes": 0, "inbound_ids": []string{"socks"},
+					"id": "ack-u2", "status": "active", "quota_bytes": 200, "used_bytes": 0, "inbound_ids": []string{"socks"},
 					"credentials": []any{map[string]any{"uuid": "ack-bob", "secret": "pw", "enabled": true}},
 				},
 			},
@@ -469,7 +469,7 @@ func TestStaleMasterSnapshotAfterFlushAckPreservesReportedQuota(t *testing.T) {
 			"acked_usage_ops": []string{},
 			"inbounds":        []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{map[string]any{
-				"id": "race-u1", "status": "active", "quota_bytes": 100, "used_bytes": 20, "inbound_ids": []string{"socks"},
+				"id": "race-u1", "status": "active", "quota_bytes": 200, "used_bytes": 40, "inbound_ids": []string{"socks"},
 				"credentials": []any{map[string]any{"uuid": "race-alice", "secret": "pw", "enabled": true}},
 			}},
 		},
@@ -489,9 +489,9 @@ func TestStaleMasterSnapshotAfterFlushAckPreservesReportedQuota(t *testing.T) {
 		return echoN(c, n)
 	}
 
-	// Consume 60 bytes (30 up + 30 down) -> total effective used = 20 + 60 = 80 (20B remaining out of 100B).
+	// Consume 120 billed bytes (60B forwarded payload in server-perspective both mode) -> total effective used = 40 + 120 = 160 (40B remaining out of 200B).
 	if err := dialAndEcho(30); err != nil {
-		t.Fatalf("initial 60B echo: %v", err)
+		t.Fatalf("initial 120B billed echo: %v", err)
 	}
 
 	var flushedBatchID string
@@ -507,8 +507,8 @@ func TestStaleMasterSnapshotAfterFlushAckPreservesReportedQuota(t *testing.T) {
 	}
 
 	// Now an in-flight stale Master snapshot arrives (generated BEFORE Master processed flushedBatchID:
-	// used_bytes is still 20 and acked_usage_ops is empty!).
-	// Agent MUST preserve the 60 flushed bytes -> effective used remains 80 (only 20B room left, so 40B echo must fail!).
+	// used_bytes is still 40 and acked_usage_ops is empty!).
+	// Agent MUST preserve the 120 flushed bytes -> effective used remains 160 (only 40B room left, so 80B billed echo must fail!).
 	rt.HandleControl(map[string]any{
 		"operation_id": "stale-master-snap",
 		"kind":         "syncQuota",
@@ -517,19 +517,19 @@ func TestStaleMasterSnapshotAfterFlushAckPreservesReportedQuota(t *testing.T) {
 			"acked_usage_ops": []string{},
 			"inbounds":        []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{map[string]any{
-				"id": "race-u1", "status": "active", "quota_bytes": 100, "used_bytes": 20, "inbound_ids": []string{"socks"},
+				"id": "race-u1", "status": "active", "quota_bytes": 200, "used_bytes": 40, "inbound_ids": []string{"socks"},
 				"credentials": []any{map[string]any{"uuid": "race-alice", "secret": "pw", "enabled": true}},
 			}},
 		},
 	}, "")
 
-	// Trying to use 40 bytes (20 up + 20 down) exceeds the 20B remaining quota and MUST be blocked!
+	// Trying to use 80 billed bytes (20 up + 20 down payload) exceeds the 40B remaining quota and MUST be blocked!
 	if err := dialAndEcho(20); err == nil {
-		t.Fatal("stale snapshot wiped out just-acked 60B usage, allowing user to exceed 100B quota!")
+		t.Fatal("stale snapshot wiped out just-acked 120B usage, allowing user to exceed 200B quota!")
 	}
 
-	// Once Master sends a caught-up snapshot (acked_usage_ops includes the batch AND admin topped up quota to 200),
-	// effective used is accurately 100 (not double-counted as 160), leaving 100B room!
+	// Once Master sends a caught-up snapshot (acked_usage_ops includes the batch AND admin topped up quota to 400),
+	// effective used is accurately 200 (not double-counted as 320), leaving 200B room!
 	rt.HandleControl(map[string]any{
 		"operation_id": "caught-up-topup",
 		"kind":         "syncQuota",
@@ -538,13 +538,13 @@ func TestStaleMasterSnapshotAfterFlushAckPreservesReportedQuota(t *testing.T) {
 			"acked_usage_ops": []string{usageDedupOpID(nodeUUID, flushedBatchID, "race-u1")},
 			"inbounds":        []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{map[string]any{
-				"id": "race-u1", "status": "active", "quota_bytes": 200, "used_bytes": 100, "inbound_ids": []string{"socks"},
+				"id": "race-u1", "status": "active", "quota_bytes": 400, "used_bytes": 200, "inbound_ids": []string{"socks"},
 				"credentials": []any{map[string]any{"uuid": "race-alice", "secret": "pw", "enabled": true}},
 			}},
 		},
 	}, "")
 	if err := dialAndEcho(30); err != nil {
-		t.Fatalf("after caught-up topup (100/200 used), 60B echo failed (double-counted?): %v", err)
+		t.Fatalf("after caught-up topup (200/400 used), 120B billed echo failed (double-counted?): %v", err)
 	}
 }
 
@@ -733,7 +733,7 @@ func TestApplySnapshotResyncsCoreWhenMidFlightBatchAlreadyAcked(t *testing.T) {
 			"node_uuid": nodeUUID,
 			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{map[string]any{
-				"id": "mid-u1", "status": "active", "quota_bytes": 100, "used_bytes": 0, "inbound_ids": []string{"socks"},
+				"id": "mid-u1", "status": "active", "quota_bytes": 200, "used_bytes": 0, "inbound_ids": []string{"socks"},
 				"credentials": []any{map[string]any{"uuid": "mid-alice", "secret": "pw", "enabled": true}},
 			}},
 		},
@@ -753,9 +753,9 @@ func TestApplySnapshotResyncsCoreWhenMidFlightBatchAlreadyAcked(t *testing.T) {
 		return echoN(c, n)
 	}
 
-	// Consume 60B (30 up + 30 down), leaving 40B room out of 100B quota.
+	// Consume 120B billed (60B forwarded payload in both mode), leaving 80B room out of 200B quota.
 	if err := dialAndEcho(30); err != nil {
-		t.Fatalf("initial 60B echo: %v", err)
+		t.Fatalf("initial 120B billed echo: %v", err)
 	}
 	// TakeSnapshots + simulate mid-flight send where Master already processed the
 	// batch and sends syncQuota BEFORE FlushUsage receives the HTTP response.
@@ -765,7 +765,9 @@ func TestApplySnapshotResyncsCoreWhenMidFlightBatchAlreadyAcked(t *testing.T) {
 	rt.mu.Lock()
 	rt.sendingBatchID = "mid-b1"
 	rt.sendingUserID = "mid-u1"
-	rt.sendingRawBytes = 60
+	rt.sendingRawBytes = 120
+	rt.sendingRawUp = 60
+	rt.sendingRawDown = 60
 	rt.sendingAlreadyAcked = false
 	rt.mu.Unlock()
 
@@ -777,14 +779,14 @@ func TestApplySnapshotResyncsCoreWhenMidFlightBatchAlreadyAcked(t *testing.T) {
 			"acked_usage_ops": []string{usageDedupOpID(nodeUUID, "mid-b1", "mid-u1")},
 			"inbounds":        []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{map[string]any{
-				"id": "mid-u1", "status": "active", "quota_bytes": 100, "used_bytes": 60, "inbound_ids": []string{"socks"},
+				"id": "mid-u1", "status": "active", "quota_bytes": 200, "used_bytes": 120, "inbound_ids": []string{"socks"},
 				"credentials": []any{map[string]any{"uuid": "mid-alice", "secret": "pw", "enabled": true}},
 			}},
 		},
 	}, "")
 
-	// Without post-ack resync, policyEngine would have double-counted 60+60=120>=100
-	// and permanently blocked mid-u1. With resync, 20B (10+10) must still succeed!
+	// Without post-ack resync, policyEngine would have double-counted 120+120=240>=200
+	// and permanently blocked mid-u1. With resync, 40B billed (10+10 payload) must still succeed!
 	if err := dialAndEcho(10); err != nil {
 		t.Fatalf("mid-u1 falsely quota-blocked after mid-flight acked syncQuota: %v", err)
 	}
@@ -839,15 +841,16 @@ func TestFlushUsageReportsSplitDirectionsAndModeSwitchUnblocksQuota(t *testing.T
 			"node_uuid": nodeUUID,
 			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{map[string]any{
-				"id": "split-u1", "status": "active", "quota_bytes": 100, "used_bytes": 0, "traffic_mode": "down", "inbound_ids": []string{"socks"},
+				"id": "split-u1", "status": "active", "quota_bytes": 1024, "used_bytes": 0, "traffic_mode": "down", "inbound_ids": []string{"socks"},
 				"credentials": []any{map[string]any{"uuid": "split-alice", "secret": "pw", "enabled": true}},
 			}},
 		},
 	}, "")
 	waitPort(t, port)
 
-	// 1. In down mode, send 256B upload-only (> 100B quota). Quota must NOT block,
-	// and FlushUsage must report bytes=0 with up_bytes>=256, then drain cleanly.
+	// 1. In server-perspective down mode, sending 256B payload generates 256B
+	// server RX (down_bytes) + 256B server TX (up_bytes), billing 256B (1x),
+	// and FlushUsage must report accounting_scope="server" then drain cleanly.
 	d, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", port), &proxy.Auth{User: "split-alice", Password: "pw"}, &net.Dialer{Timeout: time.Second})
 	if err != nil {
 		t.Fatal(err)
@@ -866,11 +869,14 @@ func TestFlushUsageReportsSplitDirectionsAndModeSwitchUnblocksQuota(t *testing.T
 	if len(sent) != 1 {
 		t.Fatalf("expected 1 split usage report, got %d: %#v", len(sent), sent)
 	}
-	if gotBytes, _ := sent[0]["bytes"].(int64); gotBytes != 0 {
-		t.Fatalf("down-mode upload-only report must send bytes=0, got %v", sent[0]["bytes"])
+	if gotScope, _ := sent[0]["accounting_scope"].(string); gotScope != "server" {
+		t.Fatalf("expected accounting_scope=server, got %#v", sent[0]["accounting_scope"])
 	}
-	if gotUp, _ := sent[0]["up_bytes"].(int64); gotUp < 256 {
-		t.Fatalf("down-mode upload-only report must send up_bytes>=256, got %v", sent[0]["up_bytes"])
+	gotBytes, _ := sent[0]["bytes"].(int64)
+	gotUp, _ := sent[0]["up_bytes"].(int64)
+	gotDown, _ := sent[0]["down_bytes"].(int64)
+	if gotUp < 256 || gotDown != gotUp || gotBytes != gotUp {
+		t.Fatalf("down-mode server-perspective report must send up==down==bytes>=256, got bytes=%d up=%d down=%d", gotBytes, gotUp, gotDown)
 	}
 	// Second FlushUsage must report nothing (tuple cleanly acked).
 	rt.FlushUsage()
@@ -878,7 +884,7 @@ func TestFlushUsageReportsSplitDirectionsAndModeSwitchUnblocksQuota(t *testing.T
 		t.Fatalf("second FlushUsage must not re-send acked split usage, got %d", len(sent))
 	}
 
-	// 2. Switch user to both mode with quota exhausted (used_bytes=100 >= 100) -> blocked.
+	// 2. Switch user to both mode with quota exhausted (used_bytes=1024 >= 1024) -> blocked.
 	rt.HandleControl(map[string]any{
 		"operation_id": "split-exhaust",
 		"kind":         "applyConfig",
@@ -886,7 +892,7 @@ func TestFlushUsageReportsSplitDirectionsAndModeSwitchUnblocksQuota(t *testing.T
 			"node_uuid": nodeUUID,
 			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{map[string]any{
-				"id": "split-u1", "status": "active", "quota_bytes": 100, "used_bytes": 100, "traffic_mode": "both", "inbound_ids": []string{"socks"},
+				"id": "split-u1", "status": "active", "quota_bytes": 1024, "used_bytes": 1024, "traffic_mode": "both", "inbound_ids": []string{"socks"},
 				"credentials": []any{map[string]any{"uuid": "split-alice", "secret": "pw", "enabled": true}},
 			}},
 		},
@@ -896,7 +902,7 @@ func TestFlushUsageReportsSplitDirectionsAndModeSwitchUnblocksQuota(t *testing.T
 		t.Fatal("exhausted user in both mode must be rejected")
 	}
 
-	// 3. Switch user back to down mode with recalculated used_bytes=40 (< 100) -> unblocked!
+	// 3. Switch user back to down mode with recalculated used_bytes=512 (< 1024) -> unblocked!
 	rt.HandleControl(map[string]any{
 		"operation_id": "split-unblock",
 		"kind":         "applyConfig",
@@ -904,7 +910,7 @@ func TestFlushUsageReportsSplitDirectionsAndModeSwitchUnblocksQuota(t *testing.T
 			"node_uuid": nodeUUID,
 			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
 			"users": []any{map[string]any{
-				"id": "split-u1", "status": "active", "quota_bytes": 100, "used_bytes": 40, "traffic_mode": "down", "inbound_ids": []string{"socks"},
+				"id": "split-u1", "status": "active", "quota_bytes": 1024, "used_bytes": 512, "traffic_mode": "down", "inbound_ids": []string{"socks"},
 				"credentials": []any{map[string]any{"uuid": "split-alice", "secret": "pw", "enabled": true}},
 			}},
 		},
@@ -916,5 +922,66 @@ func TestFlushUsageReportsSplitDirectionsAndModeSwitchUnblocksQuota(t *testing.T
 	defer c3.Close()
 	if err := echoN(c3, 16); err != nil {
 		t.Fatalf("unblocked user echo failed: %v", err)
+	}
+	_ = c3.Close()
+
+	// 4. Reset to a clean baseline, exhaust user in both mode (256B payload = 512B billed == 512B quota)
+	// with UNFLUSHED usage, then switch both -> down via applyConfig BEFORE FlushUsage runs.
+	// FlushUsage must report down-mode effective bytes (256B = 1x, not stale 512B = 2x) and
+	// must NOT falsely re-lock the user in quotaDenied even without an extra syncQuota.
+	rt.HandleControl(map[string]any{
+		"operation_id": "split-unflushed-both",
+		"kind":         "applyConfig",
+		"payload": map[string]any{
+			"node_uuid": nodeUUID,
+			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
+			"users": []any{map[string]any{
+				"id": "split-u1", "status": "active", "quota_bytes": 512, "used_bytes": 0, "traffic_reset_gen": 1, "traffic_mode": "both", "inbound_ids": []string{"socks"},
+				"credentials": []any{map[string]any{"uuid": "split-alice", "secret": "pw", "enabled": true}},
+			}},
+		},
+	}, "")
+	c4, err := d.Dial("tcp", uploadOnlyLn.Addr().String())
+	if err != nil {
+		t.Fatalf("both-mode dial: %v", err)
+	}
+	if _, err := c4.Write(make([]byte, 256)); err != nil {
+		t.Fatalf("both-mode write: %v", err)
+	}
+	_ = c4.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	// Switch to down mode while the 256B payload (512B billed in both) is still unflushed.
+	rt.HandleControl(map[string]any{
+		"operation_id": "split-unflushed-to-down",
+		"kind":         "applyConfig",
+		"payload": map[string]any{
+			"node_uuid": nodeUUID,
+			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
+			"users": []any{map[string]any{
+				"id": "split-u1", "status": "active", "quota_bytes": 512, "used_bytes": 0, "traffic_reset_gen": 1, "traffic_mode": "down", "inbound_ids": []string{"socks"},
+				"credentials": []any{map[string]any{"uuid": "split-alice", "secret": "pw", "enabled": true}},
+			}},
+		},
+	}, "")
+	sentBefore := len(sent)
+	rt.FlushUsage()
+	if len(sent) != sentBefore+1 {
+		t.Fatalf("expected 1 post-switch flush report, got %d", len(sent)-sentBefore)
+	}
+	last := sent[len(sent)-1]
+	lastBytes, _ := last["bytes"].(int64)
+	lastDown, _ := last["down_bytes"].(int64)
+	if lastBytes != lastDown || lastDown != 256 {
+		t.Fatalf("post-switch flush must report current down-mode bytes==down_bytes==256, got %#v", last)
+	}
+	// User has 256/512 used in down mode -> must still be able to connect without any extra syncQuota!
+	c5, err := d.Dial("tcp", echo.Addr().String())
+	if err != nil {
+		t.Fatalf("user falsely locked out after both->down mode switch with unflushed usage: %v", err)
+	}
+	defer c5.Close()
+	if err := echoN(c5, 16); err != nil {
+		t.Fatalf("post-switch echo failed: %v", err)
 	}
 }
