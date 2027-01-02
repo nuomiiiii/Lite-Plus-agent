@@ -237,13 +237,17 @@ func (c *xrayCore) AcknowledgeUsageItem(userID string, maxBytes int64) int64 {
 	return c.policy.ackUser(userID, maxBytes)
 }
 
+func (c *xrayCore) AcknowledgeUsageTuple(userID string, maxBilled, maxUp, maxDown int64) (int64, int64, int64) {
+	return c.policy.ackUserTuple(userID, maxBilled, maxUp, maxDown)
+}
+
 func (c *xrayCore) DiscardUserUsage(userID string) {
 	c.policy.discardUser(userID)
 }
 
 func (c *xrayCore) Presence() []Presence {
 	out := c.policy.presence()
-	unacked := c.policy.unackedMap()
+	unacked := c.policy.unackedActivityUsers()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	byID := map[string]Presence{}
@@ -289,10 +293,7 @@ func (c *xrayCore) Presence() []Presence {
 			}
 		}
 	}
-	for id, d := range unacked {
-		if d <= 0 {
-			continue
-		}
+	for id := range unacked {
 		row := byID[id]
 		row.UserID = id
 		row.Online = true
@@ -341,6 +342,7 @@ func (c *xrayCore) applyIfChangedLocked() error {
 		c.matchesBuiltTopologyLocked(nextUsers) {
 		if c.inst != nil {
 			c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+			c.lastUsers = append([]UserSpec(nil), nextUsers...)
 		} else if len(c.inbounds) == 0 {
 			c.rememberGood()
 		}

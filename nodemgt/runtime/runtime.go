@@ -45,6 +45,8 @@ type Runtime struct {
 	sendingBatchID      string
 	sendingUserID       string
 	sendingRawBytes     int64
+	sendingRawUp        int64
+	sendingRawDown      int64
 	sendingAlreadyAcked bool
 	sendingReset        bool
 	lastSnap            json.RawMessage
@@ -146,9 +148,15 @@ type opLog struct {
 }
 
 type pendingUsageItem struct {
-	UserID   string  `json:"user_id"`
-	Bytes    int64   `json:"bytes"`
-	ResetGen *uint64 `json:"reset_gen,omitempty"`
+	UserID    string  `json:"user_id"`
+	Bytes     int64   `json:"bytes"`
+	UpBytes   int64   `json:"up_bytes,omitempty"`
+	DownBytes int64   `json:"down_bytes,omitempty"`
+	ResetGen  *uint64 `json:"reset_gen,omitempty"`
+}
+
+func (item pendingUsageItem) hasUsage() bool {
+	return item.Bytes > 0 || item.UpBytes > 0 || item.DownBytes > 0
 }
 
 type pendingUsage struct {
@@ -157,21 +165,43 @@ type pendingUsage struct {
 }
 
 func mergeUsageItems(snaps []coreadapter.Snapshot) []pendingUsageItem {
-	byUser := map[string]int64{}
+	type totals struct {
+		bytes, up, down int64
+	}
+	byUser := map[string]totals{}
 	order := make([]string, 0, len(snaps))
 	for _, snap := range snaps {
-		if snap.UserID == "" || snap.Bytes <= 0 || coreadapter.IsInboundAccountID(snap.UserID) {
+		if snap.UserID == "" || coreadapter.IsInboundAccountID(snap.UserID) {
+			continue
+		}
+		if snap.Bytes <= 0 && snap.UpBytes <= 0 && snap.DownBytes <= 0 {
 			continue
 		}
 		if _, ok := byUser[snap.UserID]; !ok {
 			order = append(order, snap.UserID)
 		}
-		byUser[snap.UserID] += snap.Bytes
+		cur := byUser[snap.UserID]
+		if snap.Bytes > 0 {
+			cur.bytes += snap.Bytes
+		}
+		if snap.UpBytes > 0 {
+			cur.up += snap.UpBytes
+		}
+		if snap.DownBytes > 0 {
+			cur.down += snap.DownBytes
+		}
+		byUser[snap.UserID] = cur
 	}
 	sort.Strings(order)
 	items := make([]pendingUsageItem, 0, len(order))
 	for _, id := range order {
-		items = append(items, pendingUsageItem{UserID: id, Bytes: byUser[id]})
+		t := byUser[id]
+		items = append(items, pendingUsageItem{
+			UserID:    id,
+			Bytes:     t.bytes,
+			UpBytes:   t.up,
+			DownBytes: t.down,
+		})
 	}
 	return items
 }
@@ -723,18 +753,23 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 		}
 	}
 	now := time.Now().UTC()
-	buildUsers := func(commit bool) (users []coreadapter.UserSpec, ackSendingUser string, ackSendingRaw int64, resetUsers []string, initResetGens map[string]uint64) {
+	buildUsers := func(commit bool) (users []coreadapter.UserSpec, ackSending pendingUsageItem, resetUsers []string, initResetGens map[string]uint64) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if commit {
 			if strings.TrimSpace(snap.NodeUUID) != "" {
 				r.lastNodeUUID = snap.NodeUUID
 				r.lastAckedOps = ackedOps
-				if r.sendingBatchID != "" && r.sendingUserID != "" && r.sendingRawBytes > 0 && !r.sendingAlreadyAcked {
+				sendingHasUsage := r.sendingRawBytes > 0 || r.sendingRawUp > 0 || r.sendingRawDown > 0
+				if r.sendingBatchID != "" && r.sendingUserID != "" && sendingHasUsage && !r.sendingAlreadyAcked {
 					if _, ok := ackedOps[usageDedupOpID(snap.NodeUUID, r.sendingBatchID, r.sendingUserID)]; ok {
 						r.sendingAlreadyAcked = true
-						ackSendingUser = r.sendingUserID
-						ackSendingRaw = r.sendingRawBytes
+						ackSending = pendingUsageItem{
+							UserID:    r.sendingUserID,
+							Bytes:     r.sendingRawBytes,
+							UpBytes:   r.sendingRawUp,
+							DownBytes: r.sendingRawDown,
+						}
 					}
 				}
 			}
@@ -848,17 +883,22 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 				}
 			}
 			r.users = users
-			if r.sendingReset && !r.sendingAlreadyAcked && r.sendingUserID != "" && r.sendingRawBytes > 0 {
+			sendingHasUsage := r.sendingRawBytes > 0 || r.sendingRawUp > 0 || r.sendingRawDown > 0
+			if r.sendingReset && !r.sendingAlreadyAcked && r.sendingUserID != "" && sendingHasUsage {
 				r.sendingAlreadyAcked = true
-				ackSendingUser = r.sendingUserID
-				ackSendingRaw = r.sendingRawBytes
+				ackSending = pendingUsageItem{
+					UserID:    r.sendingUserID,
+					Bytes:     r.sendingRawBytes,
+					UpBytes:   r.sendingRawUp,
+					DownBytes: r.sendingRawDown,
+				}
 			}
 		}
-		return users, ackSendingUser, ackSendingRaw, resetUsers, initResetGens
+		return users, ackSending, resetUsers, initResetGens
 	}
 	// Preview user specs without mutating r.denied/r.usageSync/disk so a failed
 	// core.Start never strips admin revocations or discards pending usage.
-	users, _, _, _, _ := buildUsers(false)
+	users, _, _, _ := buildUsers(false)
 	certsByID := map[string]string{}
 	keepFiles := map[string]struct{}{}
 	for _, cert := range snap.Certs {
@@ -937,10 +977,10 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 	if firstErr != nil {
 		return firstErr
 	}
-	users, ackSendingUser, ackSendingRaw, resetUsers, initResetGens := buildUsers(true)
+	users, ackSending, resetUsers, initResetGens := buildUsers(true)
 	needResync := false
-	if ackSendingUser != "" && ackSendingRaw > 0 {
-		if r.ackUsageItem(ackSendingUser, ackSendingRaw) > 0 {
+	if ackSending.UserID != "" && ackSending.hasUsage() {
+		if r.ackUsagePendingItem(ackSending) {
 			needResync = true
 		}
 	}
@@ -1138,6 +1178,16 @@ func (r *Runtime) expireUsers() {
 	}
 }
 
+func (r *Runtime) clearSendingLocked() {
+	r.sendingBatchID = ""
+	r.sendingUserID = ""
+	r.sendingRawBytes = 0
+	r.sendingRawUp = 0
+	r.sendingRawDown = 0
+	r.sendingAlreadyAcked = false
+	r.sendingReset = false
+}
+
 func (r *Runtime) commitSentUsageItem(batchID string, item pendingUsageItem) {
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
@@ -1150,16 +1200,12 @@ func (r *Runtime) commitSentUsageItem(batchID string, item pendingUsageItem) {
 		_, alreadyAckedInOps = r.lastAckedOps[usageDedupOpID(r.lastNodeUUID, batchID, item.UserID)]
 	}
 	if r.sendingBatchID == batchID && r.sendingUserID == item.UserID {
-		r.sendingBatchID = ""
-		r.sendingUserID = ""
-		r.sendingRawBytes = 0
-		r.sendingAlreadyAcked = false
-		r.sendingReset = false
+		r.clearSendingLocked()
 	}
 	if alreadyAckedBySnap || alreadyAckedInOps || resetDuringSend {
 		r.mu.Unlock()
 		if !alreadyAckedBySnap {
-			r.ackUsageItem(item.UserID, item.Bytes)
+			r.ackUsagePendingItem(item)
 		}
 		return
 	}
@@ -1186,33 +1232,55 @@ func (r *Runtime) commitSentUsageItem(batchID string, item pendingUsageItem) {
 		}
 	}
 	billed := quota.ScaleBytes(item.Bytes, mult)
-	st.InFlight = append(st.InFlight, sentUsageBatch{
-		BatchID: batchID,
-		Bytes:   billed,
-		SentAt:  time.Now().UTC(),
-	})
+	if billed > 0 {
+		st.InFlight = append(st.InFlight, sentUsageBatch{
+			BatchID: batchID,
+			Bytes:   billed,
+			SentAt:  time.Now().UTC(),
+		})
+	}
 	r.mu.Unlock()
 
-	r.ackUsageItem(item.UserID, item.Bytes)
-	r.applyFlushedUsageItem(pendingUsageItem{UserID: item.UserID, Bytes: billed})
+	r.ackUsagePendingItem(item)
+	if billed > 0 {
+		r.applyFlushedUsageItem(pendingUsageItem{UserID: item.UserID, Bytes: billed})
+	}
 }
 
-func (r *Runtime) ackUsageItem(userID string, bytes int64) int64 {
-	rem := bytes
-	var total int64
+func (r *Runtime) ackUsagePendingItem(item pendingUsageItem) bool {
+	remBilled := item.Bytes
+	remUp := item.UpBytes
+	remDown := item.DownBytes
+	ackedAny := false
 	for _, core := range r.cores {
-		if rem <= 0 {
+		if remBilled <= 0 && remUp <= 0 && remDown <= 0 {
 			break
 		}
 		if acker, ok := core.(interface {
-			AcknowledgeUsageItem(string, int64) int64
+			AcknowledgeUsageTuple(string, int64, int64, int64) (int64, int64, int64)
 		}); ok {
-			acked := acker.AcknowledgeUsageItem(userID, rem)
-			total += acked
-			rem -= acked
+			ab, au, ad := acker.AcknowledgeUsageTuple(item.UserID, remBilled, remUp, remDown)
+			if ab > 0 || au > 0 || ad > 0 {
+				ackedAny = true
+			}
+			remBilled -= ab
+			remUp -= au
+			remDown -= ad
+			continue
+		}
+		if remBilled > 0 {
+			if acker, ok := core.(interface {
+				AcknowledgeUsageItem(string, int64) int64
+			}); ok {
+				ab := acker.AcknowledgeUsageItem(item.UserID, remBilled)
+				if ab > 0 {
+					ackedAny = true
+				}
+				remBilled -= ab
+			}
 		}
 	}
-	return total
+	return ackedAny
 }
 
 func (r *Runtime) resyncUsersToCores() {
@@ -1390,13 +1458,13 @@ func (r *Runtime) FlushUsage() {
 	ackedSuperseded := false
 	for i, item := range pending.Items {
 		if coreadapter.IsInboundAccountID(item.UserID) {
-			r.ackUsageItem(item.UserID, item.Bytes)
+			r.ackUsagePendingItem(item)
 			continue
 		}
 		r.mu.Lock()
 		if r.itemSupersededLocked(pending.BatchID, item.UserID, item.ResetGen, batchGen) {
 			r.mu.Unlock()
-			if r.ackUsageItem(item.UserID, item.Bytes) > 0 {
+			if r.ackUsagePendingItem(item) {
 				ackedSuperseded = true
 			}
 			continue
@@ -1404,6 +1472,8 @@ func (r *Runtime) FlushUsage() {
 		r.sendingBatchID = pending.BatchID
 		r.sendingUserID = item.UserID
 		r.sendingRawBytes = item.Bytes
+		r.sendingRawUp = item.UpBytes
+		r.sendingRawDown = item.DownBytes
 		r.sendingAlreadyAcked = false
 		r.sendingReset = false
 		r.mu.Unlock()
@@ -1413,20 +1483,22 @@ func (r *Runtime) FlushUsage() {
 				"bytes":    item.Bytes,
 				"batch_id": pending.BatchID,
 			}
+			if item.UpBytes > 0 {
+				payload["up_bytes"] = item.UpBytes
+			}
+			if item.DownBytes > 0 {
+				payload["down_bytes"] = item.DownBytes
+			}
 			if item.ResetGen != nil {
 				payload["reset_gen"] = *item.ResetGen
 			}
 			if err := send(v2.MethodNodemgtUsage, payload); err != nil {
 				r.mu.Lock()
-				r.sendingBatchID = ""
-				r.sendingUserID = ""
-				r.sendingRawBytes = 0
-				r.sendingAlreadyAcked = false
-				r.sendingReset = false
+				r.clearSendingLocked()
 				r.mu.Unlock()
 				if isPermanentUsageRejection(err) {
 					log.Printf("nodemgt usage drop rejected item user=%s batch=%s: %v", item.UserID, pending.BatchID, err)
-					if r.ackUsageItem(item.UserID, item.Bytes) > 0 {
+					if r.ackUsagePendingItem(item) {
 						ackedSuperseded = true
 					}
 					continue
@@ -1450,9 +1522,13 @@ func (r *Runtime) FlushUsage() {
 	}
 	r.flushPresence()
 	for _, core := range r.cores {
-		if _, ok := core.(interface {
+		_, hasTuple := core.(interface {
+			AcknowledgeUsageTuple(string, int64, int64, int64) (int64, int64, int64)
+		})
+		_, hasItem := core.(interface {
 			AcknowledgeUsageItem(string, int64) int64
-		}); !ok {
+		})
+		if !hasTuple && !hasItem {
 			core.AcknowledgeUsage()
 		}
 	}

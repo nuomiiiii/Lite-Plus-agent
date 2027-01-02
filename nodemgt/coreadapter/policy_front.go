@@ -313,13 +313,63 @@ func loopUsersFromCoreIn(coreIn []map[string]any) []string {
 	return out
 }
 
+type usageCounter struct {
+	billed atomic.Int64
+	up     atomic.Int64
+	down   atomic.Int64
+}
+
+type usageTriple struct {
+	billed int64
+	up     int64
+	down   int64
+}
+
+func (c *usageCounter) load() usageTriple {
+	if c == nil {
+		return usageTriple{}
+	}
+	return usageTriple{
+		billed: c.billed.Load(),
+		up:     c.up.Load(),
+		down:   c.down.Load(),
+	}
+}
+
+func (t usageTriple) sub(acked usageTriple) usageTriple {
+	return usageTriple{
+		billed: max(t.billed-acked.billed, 0),
+		up:     max(t.up-acked.up, 0),
+		down:   max(t.down-acked.down, 0),
+	}
+}
+
+func (t usageTriple) hasAny() bool {
+	return t.billed > 0 || t.up > 0 || t.down > 0
+}
+
+func recordDirUsage(ctr *usageCounter, n int64, dir trafficDir, billed bool) {
+	if ctr == nil || n <= 0 {
+		return
+	}
+	if billed {
+		ctr.billed.Add(n)
+	}
+	switch dir {
+	case trafficDirUp:
+		ctr.up.Add(n)
+	case trafficDirDown:
+		ctr.down.Add(n)
+	}
+}
+
 type policyUserState struct {
 	spec       UserSpec
 	staticAcct bool
 	blocked    atomic.Bool
 	hasExpiry  bool
 	expAt      time.Time
-	used       *atomic.Int64
+	used       *usageCounter
 	inboundSet map[string]struct{} // nil means granted on all inbounds
 }
 
@@ -361,12 +411,12 @@ type policyEngine struct {
 	byLogin    map[string]UserSpec
 	byUUID     map[string]UserSpec
 	idx        atomic.Pointer[map[string]*policyUserState]
-	usedCtr    map[string]*atomic.Int64
+	usedCtr    map[string]*usageCounter
 	quota      *quota.Ledger
 	limit      *limiter.Set
 	sess       *sessions.Set
-	acked      map[string]int64
-	captured   map[string]int64
+	acked      map[string]usageTriple
+	captured   map[string]usageTriple
 	loopUsers  atomic.Pointer[map[string]struct{}]
 	ips        *ipGuard
 	seen       map[string]map[string]time.Time
@@ -450,11 +500,11 @@ func newPolicyEngineWithRole(role string) *policyEngine {
 		denied:    map[string]struct{}{},
 		byLogin:   map[string]UserSpec{},
 		byUUID:    map[string]UserSpec{},
-		usedCtr:   map[string]*atomic.Int64{},
+		usedCtr:   map[string]*usageCounter{},
 		quota:     nodeExec.quota,
 		limit:     nodeExec.limit,
 		sess:      nodeExec.sess,
-		acked:     map[string]int64{},
+		acked:     map[string]usageTriple{},
 		ips:       nodeExec.ips,
 		seen:      map[string]map[string]time.Time{},
 		clearedAt: map[string]time.Time{},
@@ -548,13 +598,13 @@ func (p *policyEngine) isLoopUser(name string) bool {
 	return ok
 }
 
-func (p *policyEngine) counterLocked(userID string) *atomic.Int64 {
+func (p *policyEngine) counterLocked(userID string) *usageCounter {
 	if p.usedCtr == nil {
-		p.usedCtr = map[string]*atomic.Int64{}
+		p.usedCtr = map[string]*usageCounter{}
 	}
 	ctr := p.usedCtr[userID]
 	if ctr == nil {
-		ctr = &atomic.Int64{}
+		ctr = &usageCounter{}
 		p.usedCtr[userID] = ctr
 	}
 	return ctr
@@ -600,7 +650,7 @@ func (p *policyEngine) unackedBytesLocked(userID string) int64 {
 	if ctr == nil {
 		return 0
 	}
-	unacked := ctr.Load() - p.acked[userID]
+	unacked := ctr.billed.Load() - p.acked[userID].billed
 	if unacked < 0 {
 		return 0
 	}
@@ -620,6 +670,24 @@ func (p *policyEngine) unackedMap() map[string]int64 {
 		}
 		if d := p.unackedBytesLocked(id); d > 0 {
 			out[id] = d
+		}
+	}
+	return out
+}
+
+func (p *policyEngine) unackedActivityUsers() map[string]struct{} {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := map[string]struct{}{}
+	for id, ctr := range p.usedCtr {
+		if IsInboundAccountID(id) || ctr == nil {
+			continue
+		}
+		if ctr.load().sub(p.acked[id]).hasAny() {
+			out[id] = struct{}{}
 		}
 	}
 	return out
@@ -748,7 +816,7 @@ func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
 				continue
 			}
 		}
-		if p.unackedBytesLocked(id) == 0 {
+		if !p.usedCtr[id].load().sub(p.acked[id]).hasAny() {
 			delete(p.usedCtr, id)
 			delete(p.acked, id)
 		}
@@ -1050,6 +1118,9 @@ func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop
 			return 0, true, false
 		}
 		if !p.limit.Has(userID) {
+			if !st.staticAcct {
+				recordDirUsage(st.used, int64(n), dir, false)
+			}
 			return n, false, true
 		}
 		got := p.limit.Wait(userID, n, stop)
@@ -1063,6 +1134,9 @@ func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop
 		if p.quota.Room(userID) == 0 {
 			return 0, true, false
 		}
+		if !cur.staticAcct {
+			recordDirUsage(cur.used, int64(got), dir, false)
+		}
 		return got, false, true
 	}
 	if !p.limit.Has(userID) {
@@ -1070,7 +1144,7 @@ func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop
 		if !ok || allowed <= 0 {
 			return 0, exhausted, false
 		}
-		st.used.Add(allowed)
+		recordDirUsage(st.used, allowed, dir, true)
 		return int(allowed), exhausted, true
 	}
 	room := p.quota.Room(userID)
@@ -1093,7 +1167,7 @@ func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop
 	if !ok || allowed <= 0 {
 		return 0, exhausted, false
 	}
-	cur.used.Add(allowed)
+	recordDirUsage(cur.used, allowed, dir, true)
 	return int(allowed), exhausted, true
 }
 
@@ -1102,28 +1176,38 @@ func (p *policyEngine) snapshots() []Snapshot {
 	defer p.mu.Unlock()
 	if p.captured != nil {
 		out := make([]Snapshot, 0, len(p.captured))
-		for id, n := range p.captured {
+		for id, target := range p.captured {
 			if IsInboundAccountID(id) {
 				continue
 			}
-			delta := n - p.acked[id]
-			if delta > 0 {
-				out = append(out, Snapshot{UserID: id, Bytes: delta})
+			delta := target.sub(p.acked[id])
+			if delta.hasAny() {
+				out = append(out, Snapshot{
+					UserID:    id,
+					Bytes:     delta.billed,
+					UpBytes:   delta.up,
+					DownBytes: delta.down,
+				})
 			}
 		}
 		return out
 	}
 	out := make([]Snapshot, 0, len(p.usedCtr))
-	captured := map[string]int64{}
+	captured := map[string]usageTriple{}
 	for id, ctr := range p.usedCtr {
-		if IsInboundAccountID(id) {
+		if IsInboundAccountID(id) || ctr == nil {
 			continue
 		}
-		n := ctr.Load()
-		delta := n - p.acked[id]
-		if delta > 0 {
-			out = append(out, Snapshot{UserID: id, Bytes: delta})
-			captured[id] = n
+		cur := ctr.load()
+		delta := cur.sub(p.acked[id])
+		if delta.hasAny() {
+			out = append(out, Snapshot{
+				UserID:    id,
+				Bytes:     delta.billed,
+				UpBytes:   delta.up,
+				DownBytes: delta.down,
+			})
+			captured[id] = cur
 		}
 	}
 	if len(out) == 0 {
@@ -1140,10 +1224,10 @@ func (p *policyEngine) ack() {
 		return
 	}
 	if p.acked == nil {
-		p.acked = map[string]int64{}
+		p.acked = map[string]usageTriple{}
 	}
-	for id, n := range p.captured {
-		p.acked[id] = n
+	for id, target := range p.captured {
+		p.acked[id] = target
 	}
 	p.captured = nil
 }
@@ -1154,36 +1238,63 @@ func (p *policyEngine) ackUser(userID string, maxBytes int64) int64 {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	var maxUp, maxDown int64
+	if p.captured != nil {
+		if target, ok := p.captured[userID]; ok {
+			avail := target.sub(p.acked[userID])
+			if avail.billed > 0 && maxBytes >= avail.billed {
+				maxUp = avail.up
+				maxDown = avail.down
+			}
+		}
+	}
+	ackedBilled, _, _ := p.ackUserTupleLocked(userID, maxBytes, maxUp, maxDown)
+	return ackedBilled
+}
+
+func (p *policyEngine) ackUserTuple(userID string, maxBilled, maxUp, maxDown int64) (int64, int64, int64) {
+	if p == nil || userID == "" || (maxBilled <= 0 && maxUp <= 0 && maxDown <= 0) {
+		return 0, 0, 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.ackUserTupleLocked(userID, maxBilled, maxUp, maxDown)
+}
+
+func (p *policyEngine) ackUserTupleLocked(userID string, maxBilled, maxUp, maxDown int64) (int64, int64, int64) {
 	if p.captured == nil {
-		return 0
+		return 0, 0, 0
 	}
 	if p.acked == nil {
-		p.acked = map[string]int64{}
+		p.acked = map[string]usageTriple{}
 	}
 	target, ok := p.captured[userID]
 	if !ok {
-		return 0
+		return 0, 0, 0
 	}
-	avail := target - p.acked[userID]
-	if avail <= 0 {
+	avail := target.sub(p.acked[userID])
+	if !avail.hasAny() {
 		delete(p.captured, userID)
 		if len(p.captured) == 0 {
 			p.captured = nil
 		}
-		return 0
+		return 0, 0, 0
 	}
-	take := avail
-	if take > maxBytes {
-		take = maxBytes
-	}
-	p.acked[userID] += take
-	if p.acked[userID] >= target {
+	takeBilled := min(avail.billed, max(maxBilled, 0))
+	takeUp := min(avail.up, max(maxUp, 0))
+	takeDown := min(avail.down, max(maxDown, 0))
+	curAcked := p.acked[userID]
+	curAcked.billed += takeBilled
+	curAcked.up += takeUp
+	curAcked.down += takeDown
+	p.acked[userID] = curAcked
+	if !target.sub(curAcked).hasAny() {
 		delete(p.captured, userID)
 		if len(p.captured) == 0 {
 			p.captured = nil
 		}
 	}
-	return take
+	return takeBilled, takeUp, takeDown
 }
 
 func (p *policyEngine) discardUser(userID string) {
@@ -1193,11 +1304,15 @@ func (p *policyEngine) discardUser(userID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.acked == nil {
-		p.acked = map[string]int64{}
+		p.acked = map[string]usageTriple{}
 	}
 	if ctr := p.usedCtr[userID]; ctr != nil {
-		if cur := ctr.Load(); cur > p.acked[userID] {
-			p.acked[userID] = cur
+		cur := ctr.load()
+		prev := p.acked[userID]
+		p.acked[userID] = usageTriple{
+			billed: max(cur.billed, prev.billed),
+			up:     max(cur.up, prev.up),
+			down:   max(cur.down, prev.down),
 		}
 	}
 	if p.captured != nil {

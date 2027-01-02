@@ -179,6 +179,10 @@ func (c *singBoxCore) AcknowledgeUsageItem(userID string, maxBytes int64) int64 
 	return c.policy.ackUser(userID, maxBytes)
 }
 
+func (c *singBoxCore) AcknowledgeUsageTuple(userID string, maxBilled, maxUp, maxDown int64) (int64, int64, int64) {
+	return c.policy.ackUserTuple(userID, maxBilled, maxUp, maxDown)
+}
+
 func (c *singBoxCore) DiscardUserUsage(userID string) {
 	c.policy.discardUser(userID)
 }
@@ -210,6 +214,7 @@ func (c *singBoxCore) applyIfChangedLocked() error {
 		c.matchesBuiltTopologyLocked(nextUsers) {
 		if c.inst != nil {
 			c.policy.sync(liveUsers(c.users, c.denied, c.inbounds), c.denied)
+			c.lastUsers = append([]UserSpec(nil), nextUsers...)
 		} else if len(c.inbounds) == 0 {
 			c.rememberGood()
 		}

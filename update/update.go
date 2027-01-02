@@ -28,7 +28,7 @@ import (
 )
 
 var (
-	CurrentVersion string = "0.2.5.0"
+	CurrentVersion string = "0.2.5.1"
 	// Repo is the Plus agent GitHub release channel. Do not point at Lite-agent.
 	Repo string = "nuomiiiii/Lite-Plus-agent"
 )

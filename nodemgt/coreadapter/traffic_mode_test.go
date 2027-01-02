@@ -46,18 +46,28 @@ func TestPolicyEngineDirectionalAccounting(t *testing.T) {
 		t.Fatalf("u-up up: got=%d exhausted=%v ok=%v", got, exhausted, ok)
 	}
 
-	byID := map[string]int64{}
+	byID := map[string]Snapshot{}
 	for _, snap := range p.snapshots() {
-		byID[snap.UserID] = snap.Bytes
+		byID[snap.UserID] = snap
 	}
-	if byID["u-both"] != 700 {
-		t.Fatalf("u-both expected 700, got %d", byID["u-both"])
+	if got := byID["u-both"]; got.Bytes != 700 || got.UpBytes != 300 || got.DownBytes != 400 {
+		t.Fatalf("u-both expected bytes=700 up=300 down=400, got %+v", got)
 	}
-	if byID["u-down"] != 600 {
-		t.Fatalf("u-down expected 600, got %d", byID["u-down"])
+	if got := byID["u-down"]; got.Bytes != 600 || got.UpBytes != 5000 || got.DownBytes != 600 {
+		t.Fatalf("u-down expected bytes=600 up=5000 down=600, got %+v", got)
 	}
-	if byID["u-up"] != 250 {
-		t.Fatalf("u-up expected 250, got %d", byID["u-up"])
+	if got := byID["u-up"]; got.Bytes != 250 || got.UpBytes != 250 || got.DownBytes != 5000 {
+		t.Fatalf("u-up expected bytes=250 up=250 down=5000, got %+v", got)
+	}
+
+	// Acking a split snapshot via ackUserTuple drains all 3 dimensions cleanly.
+	if ab, au, ad := p.ackUserTuple("u-down", 600, 5000, 600); ab != 600 || au != 5000 || ad != 600 {
+		t.Fatalf("ackUserTuple u-down got (%d,%d,%d)", ab, au, ad)
+	}
+	for _, snap := range p.snapshots() {
+		if snap.UserID == "u-down" {
+			t.Fatalf("u-down should be drained after ackUserTuple, got %+v", snap)
+		}
 	}
 
 	// Once u-down exhausts download quota, upload MUST also be blocked.

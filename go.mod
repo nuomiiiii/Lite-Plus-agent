@@ -127,6 +127,6 @@ require (
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
 
-replace github.com/xtls/xray-core => github.com/nuomiiiii/Lite-Plus-xray v0.0.0-20270102103410-3353b0e56264
+replace github.com/xtls/xray-core => github.com/nuomiiiii/Lite-Plus-xray v0.0.0-20270102111031-2c093fe709a5
 
-replace github.com/xtls/reality => github.com/nuomiiiii/Lite-Plus-reality v0.0.0-20270102103412-8934221a63f5
+replace github.com/xtls/reality => github.com/nuomiiiii/Lite-Plus-reality v0.0.0-20270102111042-144e37daac1a

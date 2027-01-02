@@ -2,7 +2,7 @@
 
 Lite-Plus 的跨平台节点监控与节点管理 Agent。本仓库版本在基础监控之外，支持安全远程终端、文件管理、远程命令、Cloudflare Access、在线配置下发、配置结果回执，以及双核节点管理。
 
-当前稳定版本：`0.2.5.0`
+当前稳定版本：`0.2.5.1`
 
 使用 MCP 代理功能，Lite需升级至 2.3.3 或更高版本。
 
@@ -32,7 +32,7 @@ docker pull ghcr.io/nuomiiiii/lite-plus-agent:latest
 也可以拉取固定版本：
 
 ```bash
-docker pull ghcr.io/nuomiiiii/lite-plus-agent:0.2.5.0
+docker pull ghcr.io/nuomiiiii/lite-plus-agent:0.2.5.1
 ```
 
 容器的启动参数、宿主机目录挂载和节点 Token 请以 Lite 后台生成的部署命令为准。Docker 部署不会在容器内替换 Agent 二进制；升级时需拉取新镜像并重建容器。
@@ -196,6 +196,7 @@ Client ID 与 Client Secret 必须成对配置，可以选择命令行参数、�
 
 | 版本 | 主要内容 |
 | --- | --- |
+| `0.2.5.1` | 配合 Lite-Plus `0.2.5` 同版本第一次更新支持分方向流量采集与上报；切模式降额自动解封连接并优化 Xray 在线判定；兼容未更新主控并在重置流量时同步清理上下行未确认缓存。 |
 | `0.2.5.0` | 内置 Xray 升级至 `Lite-Plus v27.1.2`（基于 `v26.6.27`，合入安全修复、Vision/REALITY 稳定性修复与指纹优化，默认关闭 MPTCP 防护 CVE-2026-98432）；`sing-box` 的 Hysteria2 入站和出站支持 `salamander` 混淆；支持配合面板按方向统计用户流量（双向 / 仅下行 / 仅上行）；修复节点管理流量统计错漏账和重置同步问题，兼容新旧面板与 Agent 混合升级。 |
 | `0.2.4.0` | 同步 Lite-agent 2.4.1.0（cgroup/ZFS/磁盘容量统计、IPv4/IPv6 双栈优化、Windows 端解码与路径安全加固、SHA256SUMS 与自更新校验）；内置 sing-box 升级至 v1.14.13，支持流量倍率；修复双栈 UDP 重复绑定、反向回连用户路由与热更新、MCP 分片上传回滚，并加固节点管理与防火墙安全边界。 |
 | `0.2.2.3` | 支持反向回连，落地主动连接公网入口，并可回报落地出口 IP。落地出网跟随节点的出站地址族。Xray DoH 按填写顺序解析，全部失败后使用系统 DNS。MCP 大文件改为分块上传和下载，可断点续传。 |

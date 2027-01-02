@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nuomiiiii/lite-agent/nodemgt/coreadapter"
+	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 	"golang.org/x/net/proxy"
 )
 
@@ -323,6 +324,15 @@ func (c *countRestartCore) AcknowledgeUsageItem(userID string, maxBytes int64) i
 		return acker.AcknowledgeUsageItem(userID, maxBytes)
 	}
 	return 0
+}
+
+func (c *countRestartCore) AcknowledgeUsageTuple(userID string, maxBilled, maxUp, maxDown int64) (int64, int64, int64) {
+	if acker, ok := c.Core.(interface {
+		AcknowledgeUsageTuple(string, int64, int64, int64) (int64, int64, int64)
+	}); ok {
+		return acker.AcknowledgeUsageTuple(userID, maxBilled, maxUp, maxDown)
+	}
+	return 0, 0, 0
 }
 
 func TestApplySnapshotStagesUsersOnceAndPerItemAckPreventsDoubleCount(t *testing.T) {
@@ -777,5 +787,134 @@ func TestApplySnapshotResyncsCoreWhenMidFlightBatchAlreadyAcked(t *testing.T) {
 	// and permanently blocked mid-u1. With resync, 20B (10+10) must still succeed!
 	if err := dialAndEcho(10); err != nil {
 		t.Fatalf("mid-u1 falsely quota-blocked after mid-flight acked syncQuota: %v", err)
+	}
+}
+
+func TestFlushUsageReportsSplitDirectionsAndModeSwitchUnblocksQuota(t *testing.T) {
+	dir := t.TempDir()
+	// Accept TCP, read 256 bytes, send nothing back (upload-only test), then close.
+	uploadOnlyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uploadOnlyLn.Close()
+	go func() {
+		for {
+			c, err := uploadOnlyLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 256)
+				_, _ = io.ReadFull(conn, buf)
+			}(c)
+		}
+	}()
+
+	echo := startEcho(t)
+	defer echo.Close()
+	port := freePort(t)
+
+	var sent []map[string]any
+	rt, err := Start(filepath.Join(dir, "agent.json"), func(string, any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopGeoRuntime(rt)
+	rt.SetSender(func(method string, params any) error {
+		if method == v2.MethodNodemgtUsage {
+			if m, ok := params.(map[string]any); ok {
+				sent = append(sent, m)
+			}
+		}
+		return nil
+	})
+
+	const nodeUUID = "node-split-mode"
+	rt.HandleControl(map[string]any{
+		"operation_id": "split-init",
+		"kind":         "applyConfig",
+		"payload": map[string]any{
+			"node_uuid": nodeUUID,
+			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
+			"users": []any{map[string]any{
+				"id": "split-u1", "status": "active", "quota_bytes": 100, "used_bytes": 0, "traffic_mode": "down", "inbound_ids": []string{"socks"},
+				"credentials": []any{map[string]any{"uuid": "split-alice", "secret": "pw", "enabled": true}},
+			}},
+		},
+	}, "")
+	waitPort(t, port)
+
+	// 1. In down mode, send 256B upload-only (> 100B quota). Quota must NOT block,
+	// and FlushUsage must report bytes=0 with up_bytes>=256, then drain cleanly.
+	d, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", port), &proxy.Auth{User: "split-alice", Password: "pw"}, &net.Dialer{Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := d.Dial("tcp", uploadOnlyLn.Addr().String())
+	if err != nil {
+		t.Fatalf("upload-only dial: %v", err)
+	}
+	if _, err := c.Write(make([]byte, 256)); err != nil {
+		t.Fatalf("upload-only write: %v", err)
+	}
+	_ = c.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	rt.FlushUsage()
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 split usage report, got %d: %#v", len(sent), sent)
+	}
+	if gotBytes, _ := sent[0]["bytes"].(int64); gotBytes != 0 {
+		t.Fatalf("down-mode upload-only report must send bytes=0, got %v", sent[0]["bytes"])
+	}
+	if gotUp, _ := sent[0]["up_bytes"].(int64); gotUp < 256 {
+		t.Fatalf("down-mode upload-only report must send up_bytes>=256, got %v", sent[0]["up_bytes"])
+	}
+	// Second FlushUsage must report nothing (tuple cleanly acked).
+	rt.FlushUsage()
+	if len(sent) != 1 {
+		t.Fatalf("second FlushUsage must not re-send acked split usage, got %d", len(sent))
+	}
+
+	// 2. Switch user to both mode with quota exhausted (used_bytes=100 >= 100) -> blocked.
+	rt.HandleControl(map[string]any{
+		"operation_id": "split-exhaust",
+		"kind":         "applyConfig",
+		"payload": map[string]any{
+			"node_uuid": nodeUUID,
+			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
+			"users": []any{map[string]any{
+				"id": "split-u1", "status": "active", "quota_bytes": 100, "used_bytes": 100, "traffic_mode": "both", "inbound_ids": []string{"socks"},
+				"credentials": []any{map[string]any{"uuid": "split-alice", "secret": "pw", "enabled": true}},
+			}},
+		},
+	}, "")
+	if c2, err := d.Dial("tcp", echo.Addr().String()); err == nil {
+		_ = c2.Close()
+		t.Fatal("exhausted user in both mode must be rejected")
+	}
+
+	// 3. Switch user back to down mode with recalculated used_bytes=40 (< 100) -> unblocked!
+	rt.HandleControl(map[string]any{
+		"operation_id": "split-unblock",
+		"kind":         "applyConfig",
+		"payload": map[string]any{
+			"node_uuid": nodeUUID,
+			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
+			"users": []any{map[string]any{
+				"id": "split-u1", "status": "active", "quota_bytes": 100, "used_bytes": 40, "traffic_mode": "down", "inbound_ids": []string{"socks"},
+				"credentials": []any{map[string]any{"uuid": "split-alice", "secret": "pw", "enabled": true}},
+			}},
+		},
+	}, "")
+	c3, err := d.Dial("tcp", echo.Addr().String())
+	if err != nil {
+		t.Fatalf("mode-switch lowering used_bytes below quota must unblock user: %v", err)
+	}
+	defer c3.Close()
+	if err := echoN(c3, 16); err != nil {
+		t.Fatalf("unblocked user echo failed: %v", err)
 	}
 }

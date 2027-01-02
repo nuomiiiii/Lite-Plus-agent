@@ -113,8 +113,10 @@ func (u UserSpec) CountsTrafficDir(dir trafficDir) bool {
 }
 
 type Snapshot struct {
-	UserID string
-	Bytes  int64
+	UserID    string
+	Bytes     int64
+	UpBytes   int64
+	DownBytes int64
 }
 
 type PresenceIP struct {
