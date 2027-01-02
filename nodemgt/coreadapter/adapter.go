@@ -43,6 +43,31 @@ type RouteSpec struct {
 	Enabled  bool
 }
 
+const (
+	TrafficModeBoth = "both"
+	TrafficModeDown = "down"
+	TrafficModeUp   = "up"
+)
+
+type trafficDir uint8
+
+const (
+	trafficDirBoth trafficDir = iota
+	trafficDirUp
+	trafficDirDown
+)
+
+func NormalizeTrafficMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case TrafficModeDown:
+		return TrafficModeDown
+	case TrafficModeUp:
+		return TrafficModeUp
+	default:
+		return TrafficModeBoth
+	}
+}
+
 type UserSpec struct {
 	ID                string
 	UUID              string
@@ -51,6 +76,7 @@ type UserSpec struct {
 	QuotaBytes        int64
 	UsedBytes         int64
 	TrafficMultiplier *float64
+	TrafficMode       string
 	RateLimitBps      int64
 	DeviceLimit       int // unique client IP cap; 0 = unlimited. not a device/session cap.
 	Disabled          bool
@@ -66,6 +92,24 @@ func (u UserSpec) EffectiveTrafficMultiplier() float64 {
 		return 1
 	}
 	return quota.NormalizeMultiplier(*u.TrafficMultiplier)
+}
+
+func (u UserSpec) EffectiveTrafficMode() string {
+	return NormalizeTrafficMode(u.TrafficMode)
+}
+
+func (u UserSpec) CountsTrafficDir(dir trafficDir) bool {
+	if dir == trafficDirBoth {
+		return true
+	}
+	switch u.EffectiveTrafficMode() {
+	case TrafficModeDown:
+		return dir == trafficDirDown
+	case TrafficModeUp:
+		return dir == trafficDirUp
+	default:
+		return true
+	}
 }
 
 type Snapshot struct {
@@ -150,6 +194,13 @@ func inboundAccountID(proto, inboundID, user string) string {
 		proto = "http"
 	}
 	return proto + "-acct:" + strings.TrimSpace(inboundID) + ":" + user
+}
+
+// IsInboundAccountID reports whether userID is a synthetic static inbound
+// account (configured in HTTP/SOCKS/Mixed inbound settings) rather than a
+// panel-managed NodeUser.
+func IsInboundAccountID(userID string) bool {
+	return strings.HasPrefix(userID, "socks-acct:") || strings.HasPrefix(userID, "http-acct:")
 }
 
 func inboundSettingsAccounts(in InboundSpec) []UserSpec {

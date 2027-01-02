@@ -315,6 +315,7 @@ func loopUsersFromCoreIn(coreIn []map[string]any) []string {
 
 type policyUserState struct {
 	spec       UserSpec
+	staticAcct bool
 	blocked    atomic.Bool
 	hasExpiry  bool
 	expAt      time.Time
@@ -614,6 +615,9 @@ func (p *policyEngine) unackedMap() map[string]int64 {
 	defer p.mu.Unlock()
 	out := map[string]int64{}
 	for id := range p.usedCtr {
+		if IsInboundAccountID(id) {
+			continue
+		}
 		if d := p.unackedBytesLocked(id); d > 0 {
 			out[id] = d
 		}
@@ -689,6 +693,7 @@ func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
 		}
 		st := &policyUserState{
 			spec:       u,
+			staticAcct: IsInboundAccountID(u.ID),
 			hasExpiry:  hasExp,
 			expAt:      expAt,
 			used:       ctr,
@@ -731,6 +736,11 @@ func (p *policyEngine) sync(users []UserSpec, denied map[string]struct{}) {
 	}
 	for id := range p.usedCtr {
 		if _, ok := activeIDs[id]; ok {
+			continue
+		}
+		if IsInboundAccountID(id) {
+			delete(p.usedCtr, id)
+			delete(p.acked, id)
 			continue
 		}
 		if p.captured != nil {
@@ -1019,17 +1029,41 @@ func (p *policyEngine) presence() []Presence {
 }
 
 func (p *policyEngine) takeBytes(userID string, n int, stop <-chan struct{}) (int, bool) {
-	got, _, ok := p.takeBytesEx(userID, n, stop)
+	got, _, ok := p.takeBytesDirEx(userID, n, trafficDirBoth, stop)
 	return got, ok
 }
 
 func (p *policyEngine) takeBytesEx(userID string, n int, stop <-chan struct{}) (int, bool, bool) {
+	return p.takeBytesDirEx(userID, n, trafficDirBoth, stop)
+}
+
+func (p *policyEngine) takeBytesDirEx(userID string, n int, dir trafficDir, stop <-chan struct{}) (int, bool, bool) {
 	if n <= 0 {
 		return 0, false, true
 	}
 	st := p.lookupState(userID)
 	if st == nil || st.isBlocked() {
 		return 0, false, false
+	}
+	if st.staticAcct || !st.spec.CountsTrafficDir(dir) {
+		if p.quota.Room(userID) == 0 {
+			return 0, true, false
+		}
+		if !p.limit.Has(userID) {
+			return n, false, true
+		}
+		got := p.limit.Wait(userID, n, stop)
+		if got <= 0 {
+			return 0, false, false
+		}
+		cur := p.lookupState(userID)
+		if cur == nil || cur.isBlocked() {
+			return 0, false, false
+		}
+		if p.quota.Room(userID) == 0 {
+			return 0, true, false
+		}
+		return got, false, true
 	}
 	if !p.limit.Has(userID) {
 		allowed, exhausted, ok := p.quota.Consume(userID, int64(n))
@@ -1069,6 +1103,9 @@ func (p *policyEngine) snapshots() []Snapshot {
 	if p.captured != nil {
 		out := make([]Snapshot, 0, len(p.captured))
 		for id, n := range p.captured {
+			if IsInboundAccountID(id) {
+				continue
+			}
 			delta := n - p.acked[id]
 			if delta > 0 {
 				out = append(out, Snapshot{UserID: id, Bytes: delta})
@@ -1079,6 +1116,9 @@ func (p *policyEngine) snapshots() []Snapshot {
 	out := make([]Snapshot, 0, len(p.usedCtr))
 	captured := map[string]int64{}
 	for id, ctr := range p.usedCtr {
+		if IsInboundAccountID(id) {
+			continue
+		}
 		n := ctr.Load()
 		delta := n - p.acked[id]
 		if delta > 0 {
@@ -2363,6 +2403,7 @@ func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec
 			reqWriter = &policyMeterWriter{
 				w:      backend,
 				userID: spec.ID,
+				dir:    trafficDirUp,
 				policy: policy,
 				stop:   reqStop,
 			}
@@ -2413,13 +2454,14 @@ func handleIdentityHTTPSpec(front *spliceFront, client net.Conn, fspec frontSpec
 		})
 		defer untrackResp()
 	}
-	policyCopy(client, br, spec.ID, policy, stop)
+	policyCopy(client, br, spec.ID, trafficDirDown, policy, stop)
 	closeStop()
 }
 
 type policyMeterWriter struct {
 	w         io.Writer
 	userID    string
+	dir       trafficDir
 	policy    *policyEngine
 	stop      <-chan struct{}
 	exhausted bool
@@ -2432,7 +2474,7 @@ func (w *policyMeterWriter) Write(p []byte) (int, error) {
 			w.policy.deny(w.userID)
 			return total, io.ErrShortWrite
 		}
-		allowed, exhausted, ok := w.policy.takeBytesEx(w.userID, len(p), w.stop)
+		allowed, exhausted, ok := w.policy.takeBytesDirEx(w.userID, len(p), w.dir, w.stop)
 		if !ok || allowed <= 0 {
 			if exhausted {
 				w.policy.deny(w.userID)
@@ -3280,11 +3322,11 @@ func splicePolicy(client, backend net.Conn, cr, br io.Reader, userID string, pol
 	}
 	done := make(chan struct{}, 2)
 	go func() {
-		policyCopy(backend, cr, userID, policy, stop)
+		policyCopy(backend, cr, userID, trafficDirUp, policy, stop)
 		done <- struct{}{}
 	}()
 	go func() {
-		policyCopy(client, br, userID, policy, stop)
+		policyCopy(client, br, userID, trafficDirDown, policy, stop)
 		done <- struct{}{}
 	}()
 	<-done
@@ -3294,7 +3336,7 @@ func splicePolicy(client, backend net.Conn, cr, br io.Reader, userID string, pol
 	<-done
 }
 
-func policyCopy(dst io.Writer, src io.Reader, userID string, policy *policyEngine, stop <-chan struct{}) {
+func policyCopy(dst io.Writer, src io.Reader, userID string, dir trafficDir, policy *policyEngine, stop <-chan struct{}) {
 	bp := copyBufPool.Get().(*[]byte)
 	buf := *bp
 	defer copyBufPool.Put(bp)
@@ -3303,7 +3345,7 @@ func policyCopy(dst io.Writer, src io.Reader, userID string, policy *policyEngin
 		if n > 0 {
 			off := 0
 			for off < n {
-				got, exhausted, ok := policy.takeBytesEx(userID, n-off, stop)
+				got, exhausted, ok := policy.takeBytesDirEx(userID, n-off, dir, stop)
 				if !ok || got <= 0 {
 					if exhausted {
 						policy.deny(userID)

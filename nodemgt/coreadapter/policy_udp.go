@@ -152,7 +152,7 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 						putUDPBuf(pkt.pooled)
 						continue
 					}
-					if !accountPolicyUDP(policy, spec.ID, len(payload), stop) {
+					if !accountPolicyUDP(policy, spec.ID, len(payload), trafficDirDown, stop) {
 						putUDPBuf(pkt.pooled)
 						return
 					}
@@ -173,7 +173,7 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 					putUDPBuf(pkt.pooled)
 					continue
 				}
-				if !accountPolicyUDP(policy, spec.ID, len(data), stop) {
+				if !accountPolicyUDP(policy, spec.ID, len(data), trafficDirDown, stop) {
 					putUDPBuf(pkt.pooled)
 					return
 				}
@@ -200,7 +200,7 @@ func handlePolicyExitUDP(front *spliceFront, client net.Conn, policy *policyEngi
 				continue
 			}
 			clientAddr = pkt.from
-			if !accountPolicyUDP(policy, spec.ID, len(payload), stop) {
+			if !accountPolicyUDP(policy, spec.ID, len(payload), trafficDirUp, stop) {
 				putUDPBuf(pkt.pooled)
 				return
 			}
@@ -498,8 +498,8 @@ func udpBindHostForClient(client net.Conn) string {
 	return host
 }
 
-func accountPolicyUDP(policy *policyEngine, userID string, n int, stop <-chan struct{}) bool {
-	return policy.accountLinkBytesContext(userID, n, stop)
+func accountPolicyUDP(policy *policyEngine, userID string, n int, dir trafficDir, stop <-chan struct{}) bool {
+	return policy.accountLinkBytesDirContext(userID, n, dir, stop)
 }
 
 func parseSocksUDP(pkt []byte) (string, []byte, error) {

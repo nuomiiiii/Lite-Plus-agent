@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -61,9 +62,24 @@ type sentUsageBatch struct {
 }
 
 type userUsageSync struct {
-	BaseUsed   int64
-	ResetCycle string
-	InFlight   []sentUsageBatch
+	BaseUsed    int64
+	ResetCycle  string
+	ResetGen    uint64
+	HasResetGen bool
+	InFlight    []sentUsageBatch
+}
+
+type permanentUsageError interface {
+	error
+	PermanentUsageRejection() bool
+}
+
+func isPermanentUsageRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	var p permanentUsageError
+	return errors.As(err, &p) && p.PermanentUsageRejection()
 }
 
 func (r *Runtime) bumpResetGenLocked(userID string) {
@@ -89,6 +105,21 @@ func (r *Runtime) snapshotResetGen() map[string]uint64 {
 	return snap
 }
 
+func (r *Runtime) snapshotMasterResetGen() map[string]uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.usageSync) == 0 {
+		return nil
+	}
+	snap := make(map[string]uint64, len(r.usageSync))
+	for k, st := range r.usageSync {
+		if st != nil && st.HasResetGen {
+			snap[k] = st.ResetGen
+		}
+	}
+	return snap
+}
+
 const maxSentUsageRetention = 30 * time.Minute
 
 func usageDedupOpID(nodeUUID, batchID, userID string) string {
@@ -104,7 +135,7 @@ const (
 	snapInternalReload
 )
 
-const currentTargetFingerprintVersion = 2
+const currentTargetFingerprintVersion = 3
 
 type opLog struct {
 	LatestSeq           int            `json:"latest_seq"`
@@ -115,8 +146,9 @@ type opLog struct {
 }
 
 type pendingUsageItem struct {
-	UserID string `json:"user_id"`
-	Bytes  int64  `json:"bytes"`
+	UserID   string  `json:"user_id"`
+	Bytes    int64   `json:"bytes"`
+	ResetGen *uint64 `json:"reset_gen,omitempty"`
 }
 
 type pendingUsage struct {
@@ -128,7 +160,7 @@ func mergeUsageItems(snaps []coreadapter.Snapshot) []pendingUsageItem {
 	byUser := map[string]int64{}
 	order := make([]string, 0, len(snaps))
 	for _, snap := range snaps {
-		if snap.UserID == "" || snap.Bytes <= 0 {
+		if snap.UserID == "" || snap.Bytes <= 0 || coreadapter.IsInboundAccountID(snap.UserID) {
 			continue
 		}
 		if _, ok := byUser[snap.UserID]; !ok {
@@ -422,10 +454,10 @@ func (r *Runtime) applySnapshotModeLocked(payload json.RawMessage, mode snapshot
 }
 
 func (r *Runtime) reconcileMasterUsedLocked(nodeUUID string, ackedOps map[string]struct{}, opID string, mode snapshotMode, userID string, masterUsed int64, resetCycle string, now time.Time) (int64, bool) {
-	return r.reconcileMasterUsedOptLocked(nodeUUID, ackedOps, opID, mode, userID, masterUsed, resetCycle, now, true)
+	return r.reconcileMasterUsedOptLocked(nodeUUID, ackedOps, opID, mode, userID, masterUsed, resetCycle, nil, now, true)
 }
 
-func (r *Runtime) reconcileMasterUsedOptLocked(nodeUUID string, ackedOps map[string]struct{}, opID string, mode snapshotMode, userID string, masterUsed int64, resetCycle string, now time.Time, commit bool) (int64, bool) {
+func (r *Runtime) reconcileMasterUsedOptLocked(nodeUUID string, ackedOps map[string]struct{}, opID string, mode snapshotMode, userID string, masterUsed int64, resetCycle string, masterResetGen *uint64, now time.Time, commit bool) (int64, bool) {
 	if commit && r.usageSync == nil {
 		r.usageSync = map[string]*userUsageSync{}
 	}
@@ -436,9 +468,15 @@ func (r *Runtime) reconcileMasterUsedOptLocked(nodeUUID string, ackedOps map[str
 	if st == nil {
 		resetOp := mode != snapInternalReload && isTrafficResetForUser(opID, userID, masterUsed)
 		if commit {
+			var gen uint64
+			if masterResetGen != nil {
+				gen = *masterResetGen
+			}
 			r.usageSync[userID] = &userUsageSync{
-				BaseUsed:   masterUsed,
-				ResetCycle: resetCycle,
+				BaseUsed:    masterUsed,
+				ResetCycle:  resetCycle,
+				ResetGen:    gen,
+				HasResetGen: masterResetGen != nil,
 			}
 			if resetOp {
 				r.bumpResetGenLocked(userID)
@@ -468,9 +506,26 @@ func (r *Runtime) reconcileMasterUsedOptLocked(nodeUUID string, ackedOps map[str
 		return masterUsed + unconfirmed, false
 	}
 
+	// Ignore an out-of-order pre-reset snapshot when Master explicitly sent a
+	// lower traffic_reset_gen than we already observed. If traffic_reset_gen is
+	// omitted (older Master or downgrade), fall back to cycle/opID matching.
+	if masterResetGen != nil && st.HasResetGen && st.ResetGen > 0 && *masterResetGen < st.ResetGen {
+		var unconfirmed int64
+		for _, b := range pruned {
+			if strings.TrimSpace(nodeUUID) != "" {
+				if _, ok := ackedOps[usageDedupOpID(nodeUUID, b.BatchID, userID)]; ok {
+					continue
+				}
+			}
+			unconfirmed += b.Bytes
+		}
+		return st.BaseUsed + unconfirmed, false
+	}
+
+	genAdvanced := masterResetGen != nil && (*masterResetGen > st.ResetGen)
 	cycleChanged := resetCycle != "" && resetCycle != st.ResetCycle
 	resetOp := isTrafficResetForUser(opID, userID, masterUsed)
-	if cycleChanged || resetOp {
+	if genAdvanced || cycleChanged || resetOp {
 		if commit {
 			r.bumpResetGenLocked(userID)
 			if r.sendingBatchID != "" && r.sendingUserID == userID {
@@ -479,6 +534,15 @@ func (r *Runtime) reconcileMasterUsedOptLocked(nodeUUID string, ackedOps map[str
 			st.InFlight = nil
 			st.BaseUsed = masterUsed
 			st.ResetCycle = resetCycle
+			if masterResetGen != nil {
+				st.HasResetGen = true
+				if *masterResetGen > st.ResetGen {
+					st.ResetGen = *masterResetGen
+				}
+			} else {
+				st.HasResetGen = false
+				st.ResetGen = 0
+			}
 		}
 		return masterUsed, true
 	}
@@ -497,6 +561,15 @@ func (r *Runtime) reconcileMasterUsedOptLocked(nodeUUID string, ackedOps map[str
 			st.InFlight = kept
 			st.BaseUsed = masterUsed
 			st.ResetCycle = resetCycle
+			if masterResetGen != nil {
+				st.HasResetGen = true
+				if *masterResetGen > st.ResetGen {
+					st.ResetGen = *masterResetGen
+				}
+			} else {
+				st.HasResetGen = false
+				st.ResetGen = 0
+			}
 		}
 		return masterUsed + unconfirmed, false
 	}
@@ -574,7 +647,9 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			QuotaBytes        int64      `json:"quota_bytes"`
 			UsedBytes         int64      `json:"used_bytes"`
 			TrafficMultiplier *float64   `json:"traffic_multiplier,omitempty"`
+			TrafficMode       string     `json:"traffic_mode,omitempty"`
 			TrafficResetCycle string     `json:"traffic_reset_cycle"`
+			TrafficResetGen   *uint64    `json:"traffic_reset_gen"`
 			RateLimitBps      int64      `json:"rate_limit_bps"`
 			DeviceLimit       int        `json:"device_limit"`
 			Flow              string     `json:"flow"`
@@ -648,7 +723,7 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 		}
 	}
 	now := time.Now().UTC()
-	buildUsers := func(commit bool) (users []coreadapter.UserSpec, ackSendingUser string, ackSendingRaw int64, resetUsers []string) {
+	buildUsers := func(commit bool) (users []coreadapter.UserSpec, ackSendingUser string, ackSendingRaw int64, resetUsers []string, initResetGens map[string]uint64) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if commit {
@@ -674,9 +749,15 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			}
 		}
 		for _, u := range snap.Users {
-			effectiveMasterUsed, didReset := r.reconcileMasterUsedOptLocked(snap.NodeUUID, ackedOps, opID, mode, u.ID, u.UsedBytes, u.TrafficResetCycle, now, commit)
+			wasNew := r.usageSync == nil || r.usageSync[u.ID] == nil
+			effectiveMasterUsed, didReset := r.reconcileMasterUsedOptLocked(snap.NodeUUID, ackedOps, opID, mode, u.ID, u.UsedBytes, u.TrafficResetCycle, u.TrafficResetGen, now, commit)
 			if didReset {
 				resetUsers = append(resetUsers, u.ID)
+			} else if commit && wasNew && u.ID != "" && u.TrafficResetGen != nil && *u.TrafficResetGen > 0 {
+				if initResetGens == nil {
+					initResetGens = map[string]uint64{}
+				}
+				initResetGens[u.ID] = *u.TrafficResetGen
 			}
 			expiredNow := u.Status == "expired" || (u.ExpiresAt != nil && !u.ExpiresAt.After(now))
 			multPtr := u.TrafficMultiplier
@@ -690,6 +771,7 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 				QuotaBytes:        u.QuotaBytes,
 				UsedBytes:         effectiveMasterUsed,
 				TrafficMultiplier: multPtr,
+				TrafficMode:       coreadapter.NormalizeTrafficMode(u.TrafficMode),
 				RateLimitBps:      u.RateLimitBps,
 				DeviceLimit:       u.DeviceLimit,
 				Disabled:          u.Status == "disabled" || expiredNow,
@@ -772,11 +854,11 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 				ackSendingRaw = r.sendingRawBytes
 			}
 		}
-		return users, ackSendingUser, ackSendingRaw, resetUsers
+		return users, ackSendingUser, ackSendingRaw, resetUsers, initResetGens
 	}
 	// Preview user specs without mutating r.denied/r.usageSync/disk so a failed
 	// core.Start never strips admin revocations or discards pending usage.
-	users, _, _, _ := buildUsers(false)
+	users, _, _, _, _ := buildUsers(false)
 	certsByID := map[string]string{}
 	keepFiles := map[string]struct{}{}
 	for _, cert := range snap.Certs {
@@ -855,9 +937,12 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 	if firstErr != nil {
 		return firstErr
 	}
-	users, ackSendingUser, ackSendingRaw, resetUsers := buildUsers(true)
+	users, ackSendingUser, ackSendingRaw, resetUsers, initResetGens := buildUsers(true)
+	needResync := false
 	if ackSendingUser != "" && ackSendingRaw > 0 {
-		r.ackUsageItem(ackSendingUser, ackSendingRaw)
+		if r.ackUsageItem(ackSendingUser, ackSendingRaw) > 0 {
+			needResync = true
+		}
 	}
 	if len(resetUsers) > 0 {
 		for _, uid := range resetUsers {
@@ -872,8 +957,15 @@ func (r *Runtime) applySnapshotModeWithOpLocked(payload json.RawMessage, mode sn
 			r.bumpResetGenLocked(uid)
 		}
 		r.mu.Unlock()
-		// Re-sync policy engines now that unacked core counters for reset users
-		// have been discarded, immediately clearing any local quota-full block.
+		needResync = true
+	}
+	if len(initResetGens) > 0 {
+		r.prunePendingUsageByResetGen(initResetGens)
+	}
+	if needResync {
+		// Re-sync policy engines now that acknowledged/reset unacked core
+		// counters have been cleared, preventing double-counted quota or a
+		// stuck local quota-full block.
 		for _, core := range r.cores {
 			_ = core.ApplyUsers(users)
 		}
@@ -1105,8 +1197,9 @@ func (r *Runtime) commitSentUsageItem(batchID string, item pendingUsageItem) {
 	r.applyFlushedUsageItem(pendingUsageItem{UserID: item.UserID, Bytes: billed})
 }
 
-func (r *Runtime) ackUsageItem(userID string, bytes int64) {
+func (r *Runtime) ackUsageItem(userID string, bytes int64) int64 {
 	rem := bytes
+	var total int64
 	for _, core := range r.cores {
 		if rem <= 0 {
 			break
@@ -1114,8 +1207,25 @@ func (r *Runtime) ackUsageItem(userID string, bytes int64) {
 		if acker, ok := core.(interface {
 			AcknowledgeUsageItem(string, int64) int64
 		}); ok {
-			rem -= acker.AcknowledgeUsageItem(userID, rem)
+			acked := acker.AcknowledgeUsageItem(userID, rem)
+			total += acked
+			rem -= acked
 		}
+	}
+	return total
+}
+
+func (r *Runtime) resyncUsersToCores() {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	r.mu.Lock()
+	users := append([]coreadapter.UserSpec(nil), r.users...)
+	r.mu.Unlock()
+	if len(users) == 0 {
+		return
+	}
+	for _, core := range r.cores {
+		_ = core.ApplyUsers(users)
 	}
 }
 
@@ -1164,9 +1274,14 @@ func (r *Runtime) applyFlushedUsageItem(item pendingUsageItem) {
 	}
 }
 
-func (r *Runtime) itemSupersededLocked(batchID, userID string, batchGen map[string]uint64) bool {
+func (r *Runtime) itemSupersededLocked(batchID, userID string, itemResetGen *uint64, batchGen map[string]uint64) bool {
 	if r.resetGen != nil && r.resetGen[userID] > batchGen[userID] {
 		return true
+	}
+	if itemResetGen != nil && r.usageSync != nil {
+		if st := r.usageSync[userID]; st != nil && st.HasResetGen && *itemResetGen < st.ResetGen {
+			return true
+		}
 	}
 	if r.lastNodeUUID != "" && len(r.lastAckedOps) > 0 {
 		if _, acked := r.lastAckedOps[usageDedupOpID(r.lastNodeUUID, batchID, userID)]; acked {
@@ -1188,10 +1303,10 @@ func (r *Runtime) enforcePendingQuota(pending *pendingUsage, batchGen map[string
 		r.quotaDenied = map[string]struct{}{}
 	}
 	for _, item := range pending.Items {
-		if item.UserID == "" || item.Bytes <= 0 {
+		if item.UserID == "" || item.Bytes <= 0 || coreadapter.IsInboundAccountID(item.UserID) {
 			continue
 		}
-		if r.itemSupersededLocked(pending.BatchID, item.UserID, batchGen) {
+		if r.itemSupersededLocked(pending.BatchID, item.UserID, item.ResetGen, batchGen) {
 			continue
 		}
 		for i := range r.users {
@@ -1223,6 +1338,7 @@ func (r *Runtime) FlushUsage() {
 	r.flushMu.Lock()
 	defer r.flushMu.Unlock()
 	batchGen := r.snapshotResetGen()
+	masterGens := r.snapshotMasterResetGen()
 	pending, _ := r.loadPendingUsage()
 	if pending == nil || len(pending.Items) == 0 {
 		var snaps []coreadapter.Snapshot
@@ -1236,6 +1352,12 @@ func (r *Runtime) FlushUsage() {
 				core.AcknowledgeUsage()
 			}
 			return
+		}
+		for i := range items {
+			if g, ok := masterGens[items[i].UserID]; ok {
+				gen := g
+				items[i].ResetGen = &gen
+			}
 		}
 		batchID := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
 		kept, err := r.savePendingUsageFiltered(batchID, items, batchGen)
@@ -1263,14 +1385,20 @@ func (r *Runtime) FlushUsage() {
 		}
 	}
 	r.mu.Unlock()
-	sentCount := 0
+	var remaining []pendingUsageItem
 	var sendErr error
-	for _, item := range pending.Items {
-		r.mu.Lock()
-		if r.itemSupersededLocked(pending.BatchID, item.UserID, batchGen) {
-			r.mu.Unlock()
+	ackedSuperseded := false
+	for i, item := range pending.Items {
+		if coreadapter.IsInboundAccountID(item.UserID) {
 			r.ackUsageItem(item.UserID, item.Bytes)
-			sentCount++
+			continue
+		}
+		r.mu.Lock()
+		if r.itemSupersededLocked(pending.BatchID, item.UserID, item.ResetGen, batchGen) {
+			r.mu.Unlock()
+			if r.ackUsageItem(item.UserID, item.Bytes) > 0 {
+				ackedSuperseded = true
+			}
 			continue
 		}
 		r.sendingBatchID = pending.BatchID
@@ -1280,11 +1408,15 @@ func (r *Runtime) FlushUsage() {
 		r.sendingReset = false
 		r.mu.Unlock()
 		if send != nil {
-			if err := send(v2.MethodNodemgtUsage, map[string]any{
+			payload := map[string]any{
 				"user_id":  item.UserID,
 				"bytes":    item.Bytes,
 				"batch_id": pending.BatchID,
-			}); err != nil {
+			}
+			if item.ResetGen != nil {
+				payload["reset_gen"] = *item.ResetGen
+			}
+			if err := send(v2.MethodNodemgtUsage, payload); err != nil {
 				r.mu.Lock()
 				r.sendingBatchID = ""
 				r.sendingUserID = ""
@@ -1292,16 +1424,26 @@ func (r *Runtime) FlushUsage() {
 				r.sendingAlreadyAcked = false
 				r.sendingReset = false
 				r.mu.Unlock()
+				if isPermanentUsageRejection(err) {
+					log.Printf("nodemgt usage drop rejected item user=%s batch=%s: %v", item.UserID, pending.BatchID, err)
+					if r.ackUsageItem(item.UserID, item.Bytes) > 0 {
+						ackedSuperseded = true
+					}
+					continue
+				}
 				sendErr = err
+				remaining = pending.Items[i:]
 				break
 			}
 		}
 		r.commitSentUsageItem(pending.BatchID, item)
-		sentCount++
+	}
+	if ackedSuperseded {
+		r.resyncUsersToCores()
 	}
 	if sendErr != nil {
 		log.Printf("nodemgt usage send: %v", sendErr)
-		if _, err := r.savePendingUsageFiltered(pending.BatchID, pending.Items[sentCount:], batchGen); err != nil {
+		if _, err := r.savePendingUsageFiltered(pending.BatchID, remaining, batchGen); err != nil {
 			log.Printf("nodemgt usage persist remaining: %v", err)
 		}
 		return
@@ -1334,7 +1476,7 @@ func (r *Runtime) flushPresence() {
 	byUser := map[string]coreadapter.Presence{}
 	for _, core := range r.cores {
 		for _, row := range core.Presence() {
-			if row.UserID == "" {
+			if row.UserID == "" || coreadapter.IsInboundAccountID(row.UserID) {
 				continue
 			}
 			prev := byUser[row.UserID]
@@ -1416,7 +1558,10 @@ func (r *Runtime) savePendingUsageFiltered(batchID string, items []pendingUsageI
 	r.mu.Lock()
 	kept := make([]pendingUsageItem, 0, len(items))
 	for _, item := range items {
-		if r.itemSupersededLocked(batchID, item.UserID, batchGen) {
+		if coreadapter.IsInboundAccountID(item.UserID) {
+			continue
+		}
+		if r.itemSupersededLocked(batchID, item.UserID, item.ResetGen, batchGen) {
 			continue
 		}
 		kept = append(kept, item)
@@ -1442,17 +1587,8 @@ func (r *Runtime) removePendingUsage() {
 	_ = os.Remove(r.pendingUsagePath())
 }
 
-func (r *Runtime) prunePendingUsageUsers(userIDs []string) {
-	if len(userIDs) == 0 || r.dir == "" {
-		return
-	}
-	drop := make(map[string]struct{}, len(userIDs))
-	for _, id := range userIDs {
-		if id != "" {
-			drop[id] = struct{}{}
-		}
-	}
-	if len(drop) == 0 {
+func (r *Runtime) prunePendingUsage(drop func(pendingUsageItem) bool) {
+	if drop == nil || r.dir == "" {
 		return
 	}
 	r.pendingFileMu.Lock()
@@ -1468,7 +1604,7 @@ func (r *Runtime) prunePendingUsageUsers(userIDs []string) {
 	kept := make([]pendingUsageItem, 0, len(pending.Items))
 	changed := false
 	for _, item := range pending.Items {
-		if _, ok := drop[item.UserID]; ok {
+		if drop(item) {
 			changed = true
 			continue
 		}
@@ -1485,6 +1621,38 @@ func (r *Runtime) prunePendingUsageUsers(userIDs []string) {
 	if next, err := json.Marshal(&pending); err == nil {
 		_ = atomicWrite(r.pendingUsagePath(), next)
 	}
+}
+
+func (r *Runtime) prunePendingUsageUsers(userIDs []string) {
+	if len(userIDs) == 0 {
+		return
+	}
+	drop := make(map[string]struct{}, len(userIDs))
+	for _, id := range userIDs {
+		if id != "" {
+			drop[id] = struct{}{}
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	r.prunePendingUsage(func(item pendingUsageItem) bool {
+		_, ok := drop[item.UserID]
+		return ok
+	})
+}
+
+func (r *Runtime) prunePendingUsageByResetGen(masterGens map[string]uint64) {
+	if len(masterGens) == 0 {
+		return
+	}
+	r.prunePendingUsage(func(item pendingUsageItem) bool {
+		if item.ResetGen == nil {
+			return false
+		}
+		curGen, ok := masterGens[item.UserID]
+		return ok && *item.ResetGen < curGen
+	})
 }
 
 func (r *Runtime) alreadyApplied(opID string) bool {
@@ -1505,14 +1673,7 @@ func (r *Runtime) staleTarget(payload json.RawMessage) bool {
 	if latest == "" {
 		return false
 	}
-	if version < currentTargetFingerprintVersion {
-		legacy := legacyTargetFingerprintV1(payload)
-		if legacy == "" {
-			return false
-		}
-		return latest != legacy
-	}
-	fp := targetFingerprint(payload)
+	fp := targetFingerprintForVersion(version, payload)
 	if fp == "" {
 		return false
 	}
@@ -1527,7 +1688,7 @@ func (r *Runtime) migrateLegacyTarget(snapshot json.RawMessage) {
 	if latest == "" || version >= currentTargetFingerprintVersion {
 		return
 	}
-	if legacyTargetFingerprintV1(snapshot) != latest {
+	if targetFingerprintForVersion(version, snapshot) != latest {
 		return
 	}
 	fp := targetFingerprint(snapshot)
@@ -1581,7 +1742,22 @@ func legacyTargetFingerprintV1(payload json.RawMessage) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func targetFingerprintForVersion(version int, payload json.RawMessage) string {
+	switch {
+	case version < 2:
+		return legacyTargetFingerprintV1(payload)
+	case version == 2:
+		return targetFingerprintWithMode(payload, false)
+	default:
+		return targetFingerprintWithMode(payload, true)
+	}
+}
+
 func targetFingerprint(payload json.RawMessage) string {
+	return targetFingerprintWithMode(payload, true)
+}
+
+func targetFingerprintWithMode(payload json.RawMessage, includeTrafficMode bool) string {
 	var snap struct {
 		ReverseForwards   []v2.ReverseForward `json:"reverse_forwards,omitempty"`
 		DialStack         string              `json:"dial_stack"`
@@ -1616,6 +1792,7 @@ func targetFingerprint(payload json.RawMessage) string {
 			Username          string   `json:"username"`
 			Status            string   `json:"status"`
 			TrafficMultiplier *float64 `json:"traffic_multiplier,omitempty"`
+			TrafficMode       string   `json:"traffic_mode,omitempty"`
 			InboundIDs        []string `json:"inbound_ids"`
 			Credentials       []struct {
 				UUID    string `json:"uuid"`
@@ -1643,6 +1820,13 @@ func targetFingerprint(payload json.RawMessage) string {
 			} else {
 				snap.Users[i].TrafficMultiplier = &m
 			}
+		}
+		if !includeTrafficMode {
+			snap.Users[i].TrafficMode = ""
+		} else if mode := coreadapter.NormalizeTrafficMode(snap.Users[i].TrafficMode); mode == coreadapter.TrafficModeBoth {
+			snap.Users[i].TrafficMode = ""
+		} else {
+			snap.Users[i].TrafficMode = mode
 		}
 	}
 	raw, err := json.Marshal(snap)

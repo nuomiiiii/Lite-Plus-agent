@@ -559,6 +559,11 @@ func (c *singBoxCore) buildConfig(users []UserSpec, inbounds []InboundSpec, outb
 					item["padding_scheme"] = splitPaddingScheme(scheme)
 				}
 			}
+			if proto == "hysteria2" {
+				if obfs := singBoxHysteria2Obfs(settingString(in.SettingsJSON, "obfs_type"), settingString(in.SettingsJSON, "obfs_password")); obfs != nil {
+					item["obfs"] = obfs
+				}
+			}
 		case "tuic":
 			tuicUsers := make([]map[string]string, 0, len(granted))
 			for _, u := range granted {
@@ -909,6 +914,13 @@ func singBoxProxyOutbound(row OutboundSpec, tag string, tags map[string]string) 
 		if pass, _ := settings["password"].(string); pass != "" {
 			item["password"] = pass
 		}
+		if proto == "hysteria2" {
+			obfsType, _ := settings["obfs_type"].(string)
+			obfsPass, _ := settings["obfs_password"].(string)
+			if obfs := singBoxHysteria2Obfs(obfsType, obfsPass); obfs != nil {
+				item["obfs"] = obfs
+			}
+		}
 	case "tuic":
 		if uuid, _ := settings["uuid"].(string); uuid != "" {
 			item["uuid"] = uuid
@@ -1178,6 +1190,20 @@ func firstString(v any) string {
 		}
 	}
 	return ""
+}
+
+func singBoxHysteria2Obfs(obfsType, obfsPassword string) map[string]any {
+	if !strings.EqualFold(strings.TrimSpace(obfsType), "salamander") {
+		return nil
+	}
+	pass := strings.TrimSpace(obfsPassword)
+	if pass == "" {
+		return nil
+	}
+	return map[string]any{
+		"type":     "salamander",
+		"password": pass,
+	}
 }
 
 func applySingBoxUDPFragment(item map[string]any, in InboundSpec) {

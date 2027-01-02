@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 
 	v2 "github.com/nuomiiiii/lite-agent/protocol/v2"
 )
@@ -43,6 +45,28 @@ func (e *httpStatusError) Error() string {
 		return e.Status
 	}
 	return fmt.Sprintf("status code: %d", e.StatusCode)
+}
+
+func (e *httpStatusError) PermanentUsageRejection() bool {
+	if e == nil || e.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	var rpcResp v2.Response
+	if err := json.Unmarshal([]byte(e.Body), &rpcResp); err != nil || rpcResp.Error == nil {
+		return false
+	}
+	switch rpcResp.Error.Code {
+	case -32700, -32600, -32601, -32602:
+		return true
+	case -32000:
+		data, _ := rpcResp.Error.Data.(string)
+		data = strings.ToLower(strings.TrimSpace(data))
+		return strings.Contains(data, "nodemgt: node mismatch") ||
+			strings.Contains(data, "nodemgt: not found") ||
+			strings.Contains(data, "nodemgt: invalid")
+	default:
+		return false
+	}
 }
 
 func isHTTPStatus(err error, statusCode int) bool {

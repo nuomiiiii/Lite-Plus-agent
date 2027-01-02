@@ -215,15 +215,19 @@ func (p *policyEngine) meterCoreTag(tag string) bool {
 }
 
 func (p *policyEngine) accountLinkBytes(userID string, n int) bool {
-	return p.accountLinkBytesContext(userID, n, nil)
+	return p.accountLinkBytesDirContext(userID, n, trafficDirBoth, nil)
 }
 
 func (p *policyEngine) accountLinkBytesContext(userID string, n int, stop <-chan struct{}) bool {
+	return p.accountLinkBytesDirContext(userID, n, trafficDirBoth, stop)
+}
+
+func (p *policyEngine) accountLinkBytesDirContext(userID string, n int, dir trafficDir, stop <-chan struct{}) bool {
 	if n <= 0 {
 		return true
 	}
 	for rem := n; rem > 0; {
-		got, exhausted, ok := p.takeBytesEx(userID, rem, stop)
+		got, exhausted, ok := p.takeBytesDirEx(userID, rem, dir, stop)
 		if !ok {
 			if stop != nil {
 				select {

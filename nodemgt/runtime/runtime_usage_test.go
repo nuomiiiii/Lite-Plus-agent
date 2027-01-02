@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -534,5 +535,247 @@ func TestStaleMasterSnapshotAfterFlushAckPreservesReportedQuota(t *testing.T) {
 	}, "")
 	if err := dialAndEcho(30); err != nil {
 		t.Fatalf("after caught-up topup (100/200 used), 60B echo failed (double-counted?): %v", err)
+	}
+}
+
+type testPermanentRejectErr struct{ msg string }
+
+func (e testPermanentRejectErr) Error() string                 { return e.msg }
+func (e testPermanentRejectErr) PermanentUsageRejection() bool { return true }
+
+func TestFlushUsageDropsPermanentlyRejectedItemWithoutBlockingOthers(t *testing.T) {
+	dir := t.TempDir()
+	rt := &Runtime{
+		dir: dir,
+		users: []coreadapter.UserSpec{
+			{ID: "u-good", QuotaBytes: 10000, UsedBytes: 0},
+		},
+	}
+	if err := rt.savePendingUsage(&pendingUsage{
+		BatchID: "b-poison",
+		Items: []pendingUsageItem{
+			{UserID: "u-deleted", Bytes: 123},
+			{UserID: "socks-acct:in1:static", Bytes: 456},
+			{UserID: "u-good", Bytes: 789},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var sent []string
+	rt.SetSender(func(method string, params any) error {
+		if method != "nodemgt.usage" {
+			return nil
+		}
+		m := params.(map[string]any)
+		uid := m["user_id"].(string)
+		if uid == "u-deleted" {
+			return testPermanentRejectErr{msg: "status code: 400, node mismatch"}
+		}
+		sent = append(sent, uid)
+		return nil
+	})
+	rt.FlushUsage()
+	if len(sent) != 1 || sent[0] != "u-good" {
+		t.Fatalf("expected u-good to flush despite permanently rejected head item, got %v", sent)
+	}
+	if _, err := os.Stat(rt.pendingUsagePath()); !os.IsNotExist(err) {
+		t.Fatalf("pending-usage.json should be removed after dropping rejected item and sending remaining: %v", err)
+	}
+}
+
+func TestTargetFingerprintTracksTrafficModeChanges(t *testing.T) {
+	base := json.RawMessage(`{"users":[{"id":"u1","username":"alice","status":"active","traffic_mode":"both"}]}`)
+	omitted := json.RawMessage(`{"users":[{"id":"u1","username":"alice","status":"active"}]}`)
+	down := json.RawMessage(`{"users":[{"id":"u1","username":"alice","status":"active","traffic_mode":"down"}]}`)
+	up := json.RawMessage(`{"users":[{"id":"u1","username":"alice","status":"active","traffic_mode":"up"}]}`)
+
+	if targetFingerprint(base) != targetFingerprint(omitted) {
+		t.Fatal("default traffic_mode=both should match omitted traffic_mode in targetFingerprint")
+	}
+	if targetFingerprint(base) == targetFingerprint(down) {
+		t.Fatal("traffic_mode=down must produce a distinct targetFingerprint")
+	}
+	if targetFingerprint(down) == targetFingerprint(up) {
+		t.Fatal("traffic_mode=down and traffic_mode=up must produce distinct targetFingerprints")
+	}
+}
+
+func TestApplySnapshotResetGenHandlesSupersededSyncQuotaAndStaleOrder(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	rt := &Runtime{
+		dir: dir,
+		usageSync: map[string]*userUsageSync{
+			"u1": {
+				BaseUsed:    500,
+				ResetCycle:  "2026-12-01",
+				ResetGen:    0,
+				HasResetGen: true,
+				InFlight:    []sentUsageBatch{{BatchID: "b1", Bytes: 200, SentAt: now}},
+			},
+			"u2": {
+				BaseUsed:    0,
+				ResetCycle:  "2026-12-01",
+				ResetGen:    0,
+				HasResetGen: true,
+				InFlight:    []sentUsageBatch{{BatchID: "b2", Bytes: 150, SentAt: now}},
+			},
+		},
+	}
+	gen0 := uint64(0)
+	if err := rt.savePendingUsage(&pendingUsage{
+		BatchID: "b-disk",
+		Items: []pendingUsageItem{
+			{UserID: "u1", Bytes: 100, ResetGen: &gen0},
+			{UserID: "u2", Bytes: 150, ResetGen: &gen0},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an applyConfig (NOT a traffic-reset: opID) after syncQuota was
+	// superseded: u1's traffic_reset_gen advanced 0->1 while u2 stayed at 0.
+	gen1 := uint64(1)
+	eff1, reset1 := rt.reconcileMasterUsedOptLocked("node-1", nil, "apply-uuid-1", snapApplyConfig, "u1", 0, "2026-12-01", &gen1, now, true)
+	eff2, reset2 := rt.reconcileMasterUsedOptLocked("node-1", nil, "apply-uuid-1", snapApplyConfig, "u2", 0, "2026-12-01", &gen0, now, true)
+	if !reset1 || eff1 != 0 || len(rt.usageSync["u1"].InFlight) != 0 {
+		t.Fatalf("u1 reset via traffic_reset_gen failed: eff=%d reset=%v inFlight=%+v", eff1, reset1, rt.usageSync["u1"].InFlight)
+	}
+	if reset2 || eff2 != 150 || len(rt.usageSync["u2"].InFlight) != 1 {
+		t.Fatalf("u2 must NOT be wiped when u1 resets: eff=%d reset=%v inFlight=%+v", eff2, reset2, rt.usageSync["u2"].InFlight)
+	}
+
+	rt.prunePendingUsageByResetGen(map[string]uint64{"u1": 1, "u2": 0})
+	pending, err := rt.loadPendingUsage()
+	if err != nil || pending == nil || len(pending.Items) != 1 || pending.Items[0].UserID != "u2" {
+		t.Fatalf("expected only u2 left in pending-usage.json after pruning gen<1, got %+v err=%v", pending, err)
+	}
+
+	// Out-of-order pre-reset snapshot with explicit gen=0 must NOT roll back u1.
+	staleEff, staleReset := rt.reconcileMasterUsedOptLocked("node-1", nil, "stale-op", snapSyncQuota, "u1", 500, "2026-12-01", &gen0, now, true)
+	if staleReset || staleEff != 0 || rt.usageSync["u1"].ResetGen != 1 {
+		t.Fatalf("out-of-order pre-reset snapshot corrupted u1: eff=%d reset=%v gen=%d", staleEff, staleReset, rt.usageSync["u1"].ResetGen)
+	}
+
+	// Legacy Master snapshot omitting traffic_reset_gen (nil) must still sync
+	// normally and clear HasResetGen so Agent stops emitting reset_gen after a
+	// Master downgrade.
+	legacyEff, legacyReset := rt.reconcileMasterUsedOptLocked("node-1", nil, "legacy-op", snapSyncQuota, "u1", 250, "2026-12-01", nil, now, true)
+	if legacyReset || legacyEff != 250 || rt.usageSync["u1"].HasResetGen || rt.usageSync["u1"].ResetGen != 0 {
+		t.Fatalf("legacy snapshot omitting traffic_reset_gen should sync and clear HasResetGen, got eff=%d reset=%v st=%+v", legacyEff, legacyReset, rt.usageSync["u1"])
+	}
+	if gens := rt.snapshotMasterResetGen(); len(gens) != 1 {
+		t.Fatalf("expected only u2 in snapshotMasterResetGen after u1 downgraded to legacy master, got %+v", gens)
+	}
+}
+
+func TestLegacyTargetV2MigratesToV3WithoutDroppingSyncQuota(t *testing.T) {
+	dir := t.TempDir()
+	snap := json.RawMessage(`{"node_uuid":"n1","inbounds":[],"users":[{"id":"u1","username":"alice","status":"active","traffic_mode":"down","inbound_ids":[],"credentials":[{"uuid":"a","secret":"s","enabled":true}]}]}`)
+	v2Hash := targetFingerprintForVersion(2, snap)
+	v3Hash := targetFingerprint(snap)
+	if v2Hash == v3Hash {
+		t.Fatal("expected v2 and v3 fingerprints to differ when traffic_mode=down")
+	}
+
+	rt := &Runtime{
+		dir: dir,
+		ops: opLog{
+			LatestTarget:        v2Hash,
+			LatestTargetVersion: 2,
+		},
+	}
+	// Before migration, staleTarget must accept syncQuota against v2 hash.
+	if rt.staleTarget(snap) {
+		t.Fatal("upgraded agent must not treat v2 target as stale before migration")
+	}
+	// Migration upgrades op-log.json from v2 -> v3 seamlessly.
+	rt.migrateLegacyTarget(snap)
+	if rt.ops.LatestTargetVersion != currentTargetFingerprintVersion || rt.ops.LatestTarget != v3Hash {
+		t.Fatalf("expected migration to v%d (%s), got v%d (%s)", currentTargetFingerprintVersion, v3Hash, rt.ops.LatestTargetVersion, rt.ops.LatestTarget)
+	}
+	if rt.staleTarget(snap) {
+		t.Fatal("migrated v3 target must accept matching syncQuota")
+	}
+	// A stale syncQuota with old traffic_mode=both must now be rejected.
+	staleSnap := json.RawMessage(`{"node_uuid":"n1","inbounds":[],"users":[{"id":"u1","username":"alice","status":"active","traffic_mode":"both","inbound_ids":[],"credentials":[{"uuid":"a","secret":"s","enabled":true}]}]}`)
+	if !rt.staleTarget(staleSnap) {
+		t.Fatal("stale syncQuota carrying outdated traffic_mode must be rejected after v3 migration")
+	}
+}
+
+func TestApplySnapshotResyncsCoreWhenMidFlightBatchAlreadyAcked(t *testing.T) {
+	dir := t.TempDir()
+	echo := startEcho(t)
+	defer echo.Close()
+	port := freePort(t)
+	rt, err := Start(filepath.Join(dir, "agent.json"), func(string, any) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopGeoRuntime(rt)
+
+	const nodeUUID = "node-midflight-ack"
+	rt.HandleControl(map[string]any{
+		"operation_id": "mid-init",
+		"kind":         "applyConfig",
+		"payload": map[string]any{
+			"node_uuid": nodeUUID,
+			"inbounds":  []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
+			"users": []any{map[string]any{
+				"id": "mid-u1", "status": "active", "quota_bytes": 100, "used_bytes": 0, "inbound_ids": []string{"socks"},
+				"credentials": []any{map[string]any{"uuid": "mid-alice", "secret": "pw", "enabled": true}},
+			}},
+		},
+	}, "")
+	waitPort(t, port)
+
+	dialAndEcho := func(n int) error {
+		d, err := proxy.SOCKS5("tcp", fmt.Sprintf("127.0.0.1:%d", port), &proxy.Auth{User: "mid-alice", Password: "pw"}, &net.Dialer{Timeout: time.Second})
+		if err != nil {
+			return err
+		}
+		c, err := d.Dial("tcp", echo.Addr().String())
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		return echoN(c, n)
+	}
+
+	// Consume 60B (30 up + 30 down), leaving 40B room out of 100B quota.
+	if err := dialAndEcho(30); err != nil {
+		t.Fatalf("initial 60B echo: %v", err)
+	}
+	// TakeSnapshots + simulate mid-flight send where Master already processed the
+	// batch and sends syncQuota BEFORE FlushUsage receives the HTTP response.
+	for _, core := range rt.cores {
+		_ = core.TakeSnapshots()
+	}
+	rt.mu.Lock()
+	rt.sendingBatchID = "mid-b1"
+	rt.sendingUserID = "mid-u1"
+	rt.sendingRawBytes = 60
+	rt.sendingAlreadyAcked = false
+	rt.mu.Unlock()
+
+	rt.HandleControl(map[string]any{
+		"operation_id": "mid-sync",
+		"kind":         "syncQuota",
+		"payload": map[string]any{
+			"node_uuid":       nodeUUID,
+			"acked_usage_ops": []string{usageDedupOpID(nodeUUID, "mid-b1", "mid-u1")},
+			"inbounds":        []any{map[string]any{"id": "socks", "core": "sing-box", "protocol": "socks", "listen": "127.0.0.1", "port": port, "enabled": true}},
+			"users": []any{map[string]any{
+				"id": "mid-u1", "status": "active", "quota_bytes": 100, "used_bytes": 60, "inbound_ids": []string{"socks"},
+				"credentials": []any{map[string]any{"uuid": "mid-alice", "secret": "pw", "enabled": true}},
+			}},
+		},
+	}, "")
+
+	// Without post-ack resync, policyEngine would have double-counted 60+60=120>=100
+	// and permanently blocked mid-u1. With resync, 20B (10+10) must still succeed!
+	if err := dialAndEcho(10); err != nil {
+		t.Fatalf("mid-u1 falsely quota-blocked after mid-flight acked syncQuota: %v", err)
 	}
 }

@@ -165,6 +165,21 @@ func (d *ipLimitDispatcher) Dispatch(ctx context.Context, dest xnet.Destination)
 		common.Interrupt(inLink.Reader)
 	})
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				stopCancel()
+				common.Close(inLink.Writer)
+				common.Interrupt(rawOutReader)
+				common.Close(rawOutWriter)
+				common.Interrupt(inLink.Reader)
+				if ls != nil {
+					_ = ls.Close()
+				}
+				if release != nil {
+					release()
+				}
+			}
+		}()
 		err := d.Dispatcher.DispatchLink(ctx, dest, outLink)
 		stopCancel()
 		// DefaultDispatcher.DispatchLink wraps outLink.Reader (either in
@@ -217,7 +232,7 @@ func xrayDestBlocked(dest xnet.Destination) bool {
 	}
 }
 
-func (d *ipLimitDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) error {
+func (d *ipLimitDispatcher) DispatchLink(ctx context.Context, dest xnet.Destination, link *transport.Link) (err error) {
 	if xrayDestBlocked(dest) {
 		if link != nil {
 			common.Close(link.Writer)
@@ -248,7 +263,23 @@ func (d *ipLimitDispatcher) DispatchLink(ctx context.Context, dest xnet.Destinat
 		common.Interrupt(rawReader)
 		common.Close(rawWriter)
 	})
-	err := d.Dispatcher.DispatchLink(ctx, dest, link)
+	defer func() {
+		if rec := recover(); rec != nil {
+			stopCancel()
+			if link != nil {
+				common.Interrupt(rawReader)
+				common.Close(rawWriter)
+			}
+			if ls != nil {
+				_ = ls.Close()
+			}
+			if release != nil {
+				release()
+			}
+			err = fmt.Errorf("dispatch panic: %v", rec)
+		}
+	}()
+	err = d.Dispatcher.DispatchLink(ctx, dest, link)
 	stopCancel()
 	wrappedByDefault := false
 	if link != nil {
@@ -388,10 +419,10 @@ func (d *ipLimitDispatcher) trackAndMeterLinks(ctx context.Context, inLink, outL
 	}
 	if meter {
 		if inLink != nil {
-			_, inLink.Writer = wrapQuotaIOSession(d.policy, userID, nil, inLink.Writer, ls)
+			inLink.Writer = wrapQuotaWriterSession(d.policy, userID, trafficDirUp, inLink.Writer, ls)
 		}
 		if outLink != nil {
-			_, outLink.Writer = wrapQuotaIOSession(d.policy, userID, nil, outLink.Writer, ls)
+			outLink.Writer = wrapQuotaWriterSession(d.policy, userID, trafficDirDown, outLink.Writer, ls)
 		}
 	}
 	return ls
@@ -407,6 +438,7 @@ func sessionInboundTag(ctx context.Context) string {
 type quotaReader struct {
 	buf.Reader
 	userID   string
+	dir      trafficDir
 	policy   *policyEngine
 	stop     <-chan struct{}
 	ls       *xrayLinkSession
@@ -441,12 +473,12 @@ func (r *quotaReader) Interrupt() {
 }
 
 func (r *quotaReader) account(mb buf.MultiBuffer, err error) (buf.MultiBuffer, error) {
-	if n := int(mb.Len()); n > 0 && !r.policy.accountLinkBytesContext(r.userID, n, r.stop) {
+	if n := int(mb.Len()); n > 0 && !r.policy.accountLinkBytesDirContext(r.userID, n, r.dir, r.stop) {
 		buf.ReleaseMulti(mb)
 		r.markDone()
 		return nil, fmt.Errorf("quota exceeded")
 	}
-	if err != nil {
+	if err != nil && err != buf.ErrReadTimeout {
 		r.markDone()
 	}
 	return mb, err
@@ -455,6 +487,7 @@ func (r *quotaReader) account(mb buf.MultiBuffer, err error) (buf.MultiBuffer, e
 type quotaWriter struct {
 	buf.Writer
 	userID    string
+	dir       trafficDir
 	policy    *policyEngine
 	stop      <-chan struct{}
 	ls        *xrayLinkSession
@@ -462,7 +495,7 @@ type quotaWriter struct {
 }
 
 func (w *quotaWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
-	if n := int(mb.Len()); n > 0 && !w.policy.accountLinkBytesContext(w.userID, n, w.stop) {
+	if n := int(mb.Len()); n > 0 && !w.policy.accountLinkBytesDirContext(w.userID, n, w.dir, w.stop) {
 		buf.ReleaseMulti(mb)
 		w.closeOnce.Do(func() {
 			if w.ls != nil {
@@ -503,12 +536,23 @@ func wrapQuotaIOSession(policy *policyEngine, userID string, r buf.Reader, w buf
 		stop = ls.stop
 	}
 	if r != nil {
-		r = &quotaReader{Reader: r, policy: policy, userID: userID, stop: stop, ls: ls}
+		r = &quotaReader{Reader: r, policy: policy, userID: userID, dir: trafficDirUp, stop: stop, ls: ls}
 	}
 	if w != nil {
-		w = &quotaWriter{Writer: w, policy: policy, userID: userID, stop: stop, ls: ls}
+		w = &quotaWriter{Writer: w, policy: policy, userID: userID, dir: trafficDirDown, stop: stop, ls: ls}
 	}
 	return r, w
+}
+
+func wrapQuotaWriterSession(policy *policyEngine, userID string, dir trafficDir, w buf.Writer, ls *xrayLinkSession) buf.Writer {
+	if w == nil {
+		return nil
+	}
+	var stop <-chan struct{}
+	if ls != nil {
+		stop = ls.stop
+	}
+	return &quotaWriter{Writer: w, policy: policy, userID: userID, dir: dir, stop: stop, ls: ls}
 }
 
 func (d *ipLimitDispatcher) hold(ctx context.Context) (func(), bool) {

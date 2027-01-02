@@ -60,3 +60,29 @@ func TestMergeSOCKSSettingsAccountID(t *testing.T) {
 		t.Fatalf("socks account %#v", live)
 	}
 }
+
+func TestPolicySnapshotsExcludeStaticInboundAccounts(t *testing.T) {
+	p := newPolicyEngine()
+	p.sync([]UserSpec{
+		{ID: "u1", UUID: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", Password: "pw"},
+		{ID: "socks-acct:s1:relay", Username: "relay", Password: "pw"},
+		{ID: "http-acct:h1:relay", Username: "relay", Password: "pw"},
+	}, nil)
+	if got, ok := p.takeBytes("u1", 128, nil); !ok || got != 128 {
+		t.Fatalf("takeBytes u1 = %d, %v", got, ok)
+	}
+	if got, ok := p.takeBytes("socks-acct:s1:relay", 256, nil); !ok || got != 256 {
+		t.Fatalf("takeBytes socks-acct = %d, %v", got, ok)
+	}
+	if got, ok := p.takeBytes("http-acct:h1:relay", 512, nil); !ok || got != 512 {
+		t.Fatalf("takeBytes http-acct = %d, %v", got, ok)
+	}
+	snaps := p.snapshots()
+	if len(snaps) != 1 || snaps[0].UserID != "u1" || snaps[0].Bytes != 128 {
+		t.Fatalf("snapshots must exclude static inbound accounts, got %+v", snaps)
+	}
+	unacked := p.unackedMap()
+	if len(unacked) != 1 || unacked["u1"] != 128 {
+		t.Fatalf("unackedMap must not accumulate static inbound accounts, got %+v", unacked)
+	}
+}
